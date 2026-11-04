@@ -440,6 +440,8 @@ function animateCollapse(el, durationMs, onDone) {
   // 内存里的「加入收藏」。条目可能已不在历史窗口内（按条数清理过），此时本地
   // 无内容可复用、toggle_favorite 也只查 state.history，只能回到收藏表重载；
   // 塞只有 id 的残缺项会让收藏视图渲染出空白卡片。
+  // 顺序必须与收藏表一致（ORDER BY favorited_at DESC）：最近收藏的排最上面。
+  // 追加到末尾会让新收藏的那条掉到列表最下面，与重载后的顺序对不上。
   // @returns {Promise<boolean>} 是否已由 reloadFavorites 做过整表重绘
   async function favoriteInMemory(id) {
     if (allFavorites.some(item => item.id === id)) return false;
@@ -448,7 +450,7 @@ function animateCollapse(el, durationMs, onDone) {
       // 收藏表是这条数据唯一可靠的来源
       return reloadFavorites();
     }
-    allFavorites.push({ ...allClipboardItems[historyIndex], is_favorite: true });
+    allFavorites.unshift({ ...allClipboardItems[historyIndex], is_favorite: true });
     return false;
   }
 
@@ -483,13 +485,24 @@ function animateCollapse(el, durationMs, onDone) {
   }
 
   // 切换收藏状态
+  // 收藏视图里爱心只有一个语义：取消收藏。那里的每一条都已在收藏表里，
+  // 若还走「切换」，一旦两边状态漂移（收藏表里没有这一行）就会把它重新收藏，
+  // 表现为「点收藏键没有用」。所以收藏视图改走幂等的删除收藏表行。
   window.toggleFavorite = async function (id) {
     console.log("[toggleFavorite] 切换收藏状态:", id);
     console.log("[toggleFavorite] 当前 allClipboardItems 数量:", allClipboardItems.length);
 
+    const inFavoritesView = !!(window.filterState && window.filterState.showFavoritesOnly);
+
     try {
       if (invoke) {
-        const newState = await invoke("toggle_favorite", { id });
+        let newState;
+        if (inFavoritesView) {
+          await invoke("delete_favorite_item", { id });
+          newState = false;
+        } else {
+          newState = await invoke("toggle_favorite", { id });
+        }
         console.log("[toggleFavorite] 后端返回新状态:", newState);
 
         // 收藏状态在内存里的同步。收藏项可能已不在历史窗口内
@@ -507,36 +520,27 @@ function animateCollapse(el, durationMs, onDone) {
 
         // 收藏数据已实时保存到数据库，无需额外保存历史记录
 
-        // 更新 UI
+        // 更新 UI：卡片元素可能已被别处的重绘换掉，找不到就只跳过卡片态更新，
+        // 列表状态仍要照常刷新（收藏视图里这条要消失）。
         const elementId = `item-${id}`;
         const element = document.getElementById(elementId);
         if (element && !alreadyRerendered) {
           applyFavoriteCardState(element, newState);
-
-          // 收藏切换动效：与粘贴动效颜色相反（标记语义 → 琥珀系）
-          // 卡片先重启动画（先移除再回加），由设置决定撤销时长
-          element.classList.remove("is-just-favorited");
-          // 触发重排后再加，让浏览器认作新动画
-          void element.offsetWidth;
-          element.classList.add("is-just-favorited");
-          const animMs = getAnimationDurationMs();
-          if (animMs > 0) {
-            setTimeout(() => element.classList.remove("is-just-favorited"), animMs + 100);
-          } else {
-            element.classList.remove("is-just-favorited");
-          }
-
-          // 如果在收藏模式下，且取消收藏，则重新应用筛选
-          if (window.filterState && window.filterState.showFavoritesOnly && !newState) {
-            console.log("[toggleFavorite] 在收藏模式下取消收藏，重新应用筛选");
-            const container = document.getElementById("clipboard-history");
-            const statusElement = document.getElementById("status");
-            if (container) {
-              applyFilters(container, statusElement);
-            }
-          }
-        } else {
+          // 不做整卡强调动效：收藏后卡片不改背景色、不缩放。
+          // 反馈只由右上角小卡片里那个按键的悬停色块承担。
+        } else if (!element) {
           console.warn("[toggleFavorite] 未找到 UI 元素:", elementId);
+        }
+
+        // 收藏视图里取消收藏：这条要从收藏列表里移除。
+        // 不依赖卡片元素是否还在，否则重绘一旦被跳过就会看着「点了没反应」。
+        if (inFavoritesView && !newState) {
+          console.log("[toggleFavorite] 在收藏模式下取消收藏，重新应用筛选");
+          const container = document.getElementById("clipboard-history");
+          const statusElement = document.getElementById("status");
+          if (container) {
+            await applyFilters(container, statusElement);
+          }
         }
       }
     } catch (error) {

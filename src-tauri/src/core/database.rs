@@ -507,9 +507,12 @@ impl Database {
     pub fn load_favorites(&self) -> Result<Vec<ClipboardItem>, String> {
         let conn = self.conn.lock().map_err(|e| format!("Failed to lock connection: {}", e))?;
 
+        // favorited_at 精确到秒，同一秒内收藏的多条顺序本就不确定；
+        // 再按 rowid 兜底（重新收藏走 INSERT OR REPLACE，会拿到新的 rowid），
+        // 保证「最近收藏的排在最上面」在列表刷新后也不乱。
         let mut stmt = conn.prepare(
             "SELECT id, format, content, preview, timestamp, word_count
-             FROM favorites ORDER BY favorited_at DESC"
+             FROM favorites ORDER BY favorited_at DESC, rowid DESC"
         ).map_err(|e| format!("Failed to prepare statement: {}", e))?;
 
         let items = stmt.query_map([], |row| {

@@ -198,16 +198,41 @@
 
     /* 增加背景模糊或渐变，防止文字干扰 */
     background: var(--bg-surface);
-    /* 纵向不留内边距：操作条高度由按钮尺寸决定，仅保留左右留白 */
-    padding: 0 var(--space-2xs);
+    /* 左右不留内边距：操作条高度由按钮尺寸决定。
+       内边距必须为 0 —— 否则按键的色块与小卡片边框之间会空出一条
+       白边，看起来像"颜色没铺满"。色块与边框齐平后，白边自然消失。 */
+    padding: 0;
     border-radius: var(--radius-sm);
     border: 1px solid var(--border-strong);
     box-shadow: var(--shadow-sm);
+    /* 裁掉子元素溢出：按键色块的外沿由这里的圆角裁切，
+       于是色块是贴着圆角边缘的一段，而不是一个浮在圆角里的方块 */
+    overflow: hidden;
 }
 
-/* :focus-within 同时覆盖"卡片自身被聚焦"与"焦点进入卡片内按钮"两种情况 */
-.clipboard-item:hover .item-actions-overlay,
-.clipboard-item:focus-within .item-actions-overlay {
+/* 操作栏只在「鼠标悬停这张卡片」时显示。
+   整条规则单独成块：后面的 :has() 选择器若不被支持，只会被整条丢弃，
+   不会把 hover 这条一起带走。 */
+.clipboard-item:hover .item-actions-overlay {
+    opacity: 1;
+    pointer-events: auto;
+    transform: scale(1);
+}
+
+/* 键盘导航时也要能看见操作栏：Tab 到卡片或卡片内的按键时，
+   操作栏跟着显示。
+   这里用 :focus-visible 而不是 :focus-within —— 后者在鼠标点击后
+   依然成立，会把这张卡的操作栏永久钉住；于是 hover 别的卡片时
+   两个操作栏同时显示。
+   拆成两条：:has() 不被支持时，只有这条失去效果，键盘用户仍能从
+   卡片本身获得焦点提示。 */
+.clipboard-item:focus-visible .item-actions-overlay {
+    opacity: 1;
+    pointer-events: auto;
+    transform: scale(1);
+}
+
+.clipboard-item:has(:focus-visible) .item-actions-overlay {
     opacity: 1;
     pointer-events: auto;
     transform: scale(1);
@@ -226,6 +251,15 @@
     cursor: pointer;
 }
 
+/* 首尾按键（收藏 / 删除）圆角归零：
+   它们紧贴小卡片的内边框，若自己还带圆角，色块四角就会露出
+   小卡片的底色，形成一圈难看的缺口。外沿圆角统一交给
+   .item-actions-overlay 的 overflow 裁切去切。 */
+.item-actions-overlay .card-btn:first-child,
+.item-actions-overlay .card-btn:last-child {
+    border-radius: 0;
+}
+
 .card-btn svg {
     width: 16px;
     height: 16px;
@@ -241,8 +275,16 @@
     outline-offset: 1px;
 }
 
+/* 操作条开了 overflow:hidden，外扩的焦点圈会被裁掉，
+   所以这里把焦点圈改成向内缩，键盘用户仍能看到焦点位置 */
+.item-actions-overlay .card-btn:focus-visible {
+    outline-offset: -2px;
+}
+
 .card-btn.btn-delete:hover {
-    background: rgba(var(--danger-color-rgb), 0.1);
+    /* 只给这个按键上色：色块由内边距归零 + overflow 裁切顶到小卡片右沿，
+       不会出现"色块旁边还有一条白边" */
+    background: rgba(var(--danger-color-rgb), 0.28);
     color: var(--danger-text);
 }
 
@@ -253,16 +295,19 @@
 }
 
 .card-btn.btn-favorite:hover {
-    background: rgba(var(--favorite-color-rgb), 0.1);
+    background: rgba(var(--favorite-color-rgb), 0.30);
     color: var(--favorite-text);
 }
 
+/* 已收藏：只改图标颜色，不加常驻底色。
+   底色留给 hover —— 否则收藏视图里每个心形都常年带一块紫底，
+   整条小卡片的底色也跟着变样。 */
 .card-btn.btn-favorite.active {
     color: var(--favorite-text);
 }
 
 .card-btn.btn-favorite.active:hover {
-    background: rgba(var(--favorite-color-rgb), 0.2);
+    background: rgba(var(--favorite-color-rgb), 0.40);
 }
 
 /* --- 粘贴动效 ---
@@ -286,9 +331,8 @@
     /* 动画结束回到卡片本身的边框，故不固定 border-color */
 }
 
-/* 全局关动效：当 :root 标记 data-anim-disabled="true" 时三类动效全部短路为即时显示 */
+/* 全局关动效：当 :root 标记 data-anim-disabled="true" 时动效全部短路为即时显示 */
 html[data-anim-disabled="true"] .clipboard-item.is-just-pasted,
-html[data-anim-disabled="true"] .clipboard-item.is-just-favorited,
 html[data-anim-disabled="true"] .clipboard-item.is-just-removed {
     animation: none;
 }
@@ -316,40 +360,9 @@ html[data-anim-disabled="true"] .clipboard-item.is-just-removed {
 }
 
 /* --- 收藏切换动效 ---
-   与粘贴动效对比：收藏是"标记语义"，不删卡片、卡片本身留下。
-   动效用琥珀色系：背景闪一下琥珀 42% 叠加 + 边框脉冲 + 缩放回弹，
-   像"被盖了个戳"的视觉。动作完成后卡片保留原有 .is-favorite 状态。
-
-   JS 入口：toggleFavorite 命中后由调用方加 class，700ms 后移除。
-   与粘贴动效同时只用一个，避免叠加导致视觉混乱。 */
-
-@keyframes favorite-pulse {
-    0% {
-        transform: scale(1);
-        background-color: transparent;
-        /* 不写 border-color：让动画 0% 继承元素当前态（.is-favorite / 默认态），
-           峰值时短暂推到 --favorite-color，结束后回到元素当前态。
-           border-color 同理由 .is-favorite / :hover / :active 接管。 */
-    }
-    30% {
-        transform: scale(0.96);
-        background-color: rgba(var(--favorite-color-rgb), 0.42);
-        border-color: var(--favorite-color);
-    }
-    /* 100% 不再硬写 background-color / border-color：transparent 让动画
-       结束后让出控制权，外层 :hover / :active / .is-favorite 直接生效。
-       避免"鼠标仍按下/悬停时，动画尾部停在非激活态、再跳一次激活态"的闪跳。 */
-    100% {
-        transform: scale(1);
-        background-color: transparent;
-    }
-}
-
-.clipboard-item.is-just-favorited {
-    /* 时长由设置决定（默认 fast 240ms），与 is-just-pasted 同步 */
-    animation: favorite-pulse var(--anim-duration-ms, 240ms) ease-out;
-    animation-fill-mode: none;
-}
+   收藏不做整卡强调：不再闪背景色、不再缩放。
+   反馈只落在右上角小卡片的那个按键上（按键自身上色），
+   卡片本身保持原样，避免整张卡在列表里闪一下、缩一下。 */
 
 /* --- 删除动效 ---
    关键帧动效经多版尝试仍有"卡一下"的体感（多组 layout 属性插值触发 reflow）。

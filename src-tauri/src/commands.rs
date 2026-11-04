@@ -285,17 +285,37 @@ pub fn delete_favorite_item(
     datastore.delete_favorite_item(&id)?;
 
     // 从内存中的收藏列表移除
-    let mut favorites_lock = lock_or_recover(&state.favorites);
-    let initial_len = favorites_lock.len();
-    favorites_lock.retain(|item| item.id != id);
-
-    if favorites_lock.len() < initial_len {
-        info!("Deleted favorite item with id: {}", id);
-        Ok(())
-    } else {
-        info!("Favorite item {} not in memory, but deleted from database", id);
-        Ok(())
+    {
+        let mut favorites_lock = lock_or_recover(&state.favorites);
+        favorites_lock.retain(|item| item.id != id);
     }
+
+    // 历史项的收藏态一并清掉：收藏视图里的「删除」等同「取消收藏」，
+    // 不清的话历史视图里的实心爱心会一直留着
+    {
+        let mut history_lock = lock_or_recover(&state.history);
+        if let Some(item) = history_lock.iter_mut().find(|item| item.id == id) {
+            item.is_favorite = false;
+        }
+    }
+
+    // 发送全量状态给前端（与 toggle_favorite 保持一致，
+    // 否则别的窗口还留着旧的收藏态）
+    let history_to_save: Vec<ClipboardItem> = {
+        let history_lock = lock_or_recover(&state.history);
+        history_lock.iter().map(|it| it.to_list_item()).collect()
+    };
+    let app_handle = state.app_handle.clone();
+    let payload = serde_json::json!({
+        "type": "state-changed",
+        "items": history_to_save
+    });
+    if let Err(e) = app_handle.emit("clipboard-update", &payload) {
+        error!("Event emit error: {:?}", e);
+    }
+
+    info!("Deleted favorite item with id: {}", id);
+    Ok(())
 }
 
 #[tauri::command]
