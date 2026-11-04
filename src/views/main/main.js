@@ -437,6 +437,30 @@ function animateCollapse(el, durationMs, onDone) {
     }
   }
 
+  // 收藏视图里取消收藏：条目先留在收藏列表里，只把收藏态翻成「未收藏」。
+  // 立刻移除等于误点一次就没法挽回；留在列表里（爱心变空心），
+  // 用户看得见自己动了哪一条，再点一次空心爱心就能收藏回去。
+  // 真正从列表里消失要等下次加载收藏表（内存副本被后端数据覆盖）。
+  //
+  // allFavorites 里的 is_favorite 同时表达「这条还在不在收藏表里」：
+  // true = 还在收藏表里，false = 已取消收藏但条目还留在列表上。
+  function keepUnfavoritedInList(id) {
+    const favIndex = allFavorites.findIndex(item => item.id === id);
+    if (favIndex !== -1) {
+      allFavorites[favIndex] = { ...allFavorites[favIndex], is_favorite: false };
+    }
+    const historyIndex = allClipboardItems.findIndex(item => item.id === id);
+    if (historyIndex !== -1) {
+      allClipboardItems[historyIndex].is_favorite = false;
+    }
+  }
+
+  // 这条是否还在收藏表里（收藏视图里的爱心据此决定是「取消」还是「重新收藏」）
+  function isStillFavorite(id) {
+    const item = allFavorites.find(it => it.id === id);
+    return !!item && item.is_favorite === true;
+  }
+
   // 内存里的「加入收藏」。条目可能已不在历史窗口内（按条数清理过），此时本地
   // 无内容可复用、toggle_favorite 也只查 state.history，只能回到收藏表重载；
   // 塞只有 id 的残缺项会让收藏视图渲染出空白卡片。
@@ -444,7 +468,19 @@ function animateCollapse(el, durationMs, onDone) {
   // 追加到末尾会让新收藏的那条掉到列表最下面，与重载后的顺序对不上。
   // @returns {Promise<boolean>} 是否已由 reloadFavorites 做过整表重绘
   async function favoriteInMemory(id) {
-    if (allFavorites.some(item => item.id === id)) return false;
+    const favIndex = allFavorites.findIndex(item => item.id === id);
+    if (favIndex !== -1) {
+      // 已经在收藏列表里：收藏视图里「取消后再点回来」就是这种。
+      // 重新收藏等于刷新了收藏时间，所以要挪到列表最上面（与收藏表的
+      // favorited_at DESC 一致），位置变了得整表重绘一次。
+      const [restored] = allFavorites.splice(favIndex, 1);
+      allFavorites.unshift({ ...restored, is_favorite: true });
+      await applyFilters(
+        document.getElementById("clipboard-history"),
+        document.getElementById("status")
+      );
+      return true;
+    }
     const historyIndex = allClipboardItems.findIndex(item => item.id === id);
     if (historyIndex === -1) {
       // 收藏表是这条数据唯一可靠的来源
@@ -485,9 +521,12 @@ function animateCollapse(el, durationMs, onDone) {
   }
 
   // 切换收藏状态
-  // 收藏视图里爱心只有一个语义：取消收藏。那里的每一条都已在收藏表里，
-  // 若还走「切换」，一旦两边状态漂移（收藏表里没有这一行）就会把它重新收藏，
-  // 表现为「点收藏键没有用」。所以收藏视图改走幂等的删除收藏表行。
+  // 收藏视图里的爱心有两个语义，取决于这条还在不在收藏表里：
+  //  - 还在（is_favorite 为 true）：取消收藏。走幂等的 delete_favorite_item，
+  //    不走 toggle —— toggle 在两边状态漂移（收藏表里已经没有这一行）时
+  //    会把它重新收藏，表现为「点收藏键没有用」。
+  //  - 已经取消、但条目还留在列表上：重新收藏。这等于刷新收藏时间，
+  //    所以条目要回到列表最上面。
   window.toggleFavorite = async function (id) {
     console.log("[toggleFavorite] 切换收藏状态:", id);
     console.log("[toggleFavorite] 当前 allClipboardItems 数量:", allClipboardItems.length);
@@ -497,7 +536,7 @@ function animateCollapse(el, durationMs, onDone) {
     try {
       if (invoke) {
         let newState;
-        if (inFavoritesView) {
+        if (inFavoritesView && isStillFavorite(id)) {
           await invoke("delete_favorite_item", { id });
           newState = false;
         } else {
@@ -514,6 +553,11 @@ function animateCollapse(el, durationMs, onDone) {
             allClipboardItems[itemIndex].is_favorite = true;
           }
           alreadyRerendered = await favoriteInMemory(id);
+        } else if (inFavoritesView) {
+          // 收藏视图里取消收藏：条目留在列表里，只把收藏态翻成未收藏。
+          // 这里不重绘列表 —— 立刻重绘会让它马上从列表里消失，
+          // 误点一次就没有挽回的余地了。它要等下次加载收藏表时才消失。
+          keepUnfavoritedInList(id);
         } else {
           unfavoriteInMemory(id);
         }
@@ -530,17 +574,6 @@ function animateCollapse(el, durationMs, onDone) {
           // 反馈只由右上角小卡片里那个按键的悬停色块承担。
         } else if (!element) {
           console.warn("[toggleFavorite] 未找到 UI 元素:", elementId);
-        }
-
-        // 收藏视图里取消收藏：这条要从收藏列表里移除。
-        // 不依赖卡片元素是否还在，否则重绘一旦被跳过就会看着「点了没反应」。
-        if (inFavoritesView && !newState) {
-          console.log("[toggleFavorite] 在收藏模式下取消收藏，重新应用筛选");
-          const container = document.getElementById("clipboard-history");
-          const statusElement = document.getElementById("status");
-          if (container) {
-            await applyFilters(container, statusElement);
-          }
         }
       }
     } catch (error) {
@@ -822,7 +855,9 @@ async function init() {
   try {
     const favorites = await invoke("load_favorites_from_db");
     updateFavorites(favorites);
-    favoriteIds = new Set(favorites.map((f) => f.id));
+    favoriteIds = new Set(
+      favorites.filter((f) => f.is_favorite === true).map((f) => f.id)
+    );
     console.log("[init] 已加载收藏数据:", favorites.length, "项");
   } catch (e) {
     console.error("[init] 加载收藏数据失败:", e);
@@ -869,7 +904,12 @@ async function init() {
         // 后端历史查询的 is_favorite 恒为 false（收藏状态存在独立收藏表），
         // 推送里的值不可信，也不能沿用本地旧值（会把已取消收藏的项锁死成实心），
         // 一律以 allFavorites 为唯一事实来源推导
-        const favoriteIds = new Set(allFavorites.map(f => f.id));
+        // allFavorites 里 is_favorite 为 false 的条目是「收藏视图里刚取消收藏、
+        // 仍留在列表上」的：它们已经不在收藏表里了，不能算进收藏集合，
+        // 否则历史视图里又会显示成实心爱心
+        const favoriteIds = new Set(
+          allFavorites.filter((f) => f.is_favorite === true).map((f) => f.id)
+        );
         // 收藏态变了就不能算「回声」跳过重绘，否则卡片上的实心爱心会一直留着
         const favoriteStateChanged = allClipboardItems.some(
           (local) => favoriteIds.has(local.id) !== (local.is_favorite === true)
