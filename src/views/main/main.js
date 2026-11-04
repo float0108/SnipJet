@@ -13,7 +13,7 @@ import {html2text} from "../../utils/formatter.js";
 import {initTitlebarButtons, pinState, filterState, syncFavoritesButtonLabel} from "./titlebar.js";
 import {handleNavigation} from "./navigation.js";
 import { renderEmptyState } from "../../components/empty-state/empty-state.js";
-import { renderHistory } from "../../components/clipboard-history/clipboard-history.js";
+import { renderHistory, markScrollablePreviews } from "../../components/clipboard-history/clipboard-history.js";
 import { clearImagePreviewSizeCache } from "../../components/clipboard-history/clipboard-item.js";
 import {log, debug, error, event} from "../../utils/logger.js";
 import { t, loadLocaleFromSettings, setLocale, applyI18n } from "../../utils/i18n.js";
@@ -368,6 +368,9 @@ function animateCollapse(el, durationMs, onDone) {
         !filterState.searchQuery.trim()
       ) {
         newFirstCard.classList.remove("is-row");
+        // 可见行数从 1 行变成多行，预览的滚动方向也跟着变（横 → 纵），
+        // 重新标记一次，否则这张卡还留着单行 marquee 的状态
+        markScrollablePreviews(newFirstCard);
       }
 
       // 2) 同步更新内存数据（不涉及后端，纯数组操作）

@@ -122,7 +122,14 @@ export function renderClipboardItem(item, options = {}) {
                            loading="lazy" />`;
     }
   } else {
-    previewHtml = `<div class="item-preview">${safeData.preview}</div>`;
+    // 预览分两层：外层是固定视口（高度 = 可见行数），内层是被滚动的那层文字。
+    // 滚动必须发生在视口内部 —— 整个视口一起位移的话，文字会溢出卡片，
+    // 卡片底部还会空出一块。
+    previewHtml = `<div class="item-preview">
+      <div class="preview-track">
+        <span class="preview-text">${safeData.preview}</span>
+      </div>
+    </div>`;
   }
 
   // 交互属性（所有条目共用）

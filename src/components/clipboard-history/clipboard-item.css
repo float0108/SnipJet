@@ -19,6 +19,8 @@
     --preview-font-size: var(--font-size-sm);
     --preview-line-height: 1.5;
     --preview-line-box: calc(var(--preview-font-size) * var(--preview-line-height));
+    /* 预览可见行数：最新条目多行，历史条目由设置控制（见 .is-row） */
+    --preview-lines: var(--latest-preview-lines, 5);
     /* 操作按钮尺寸：操作条高度由其推导 */
     --card-btn-size: 24px;
 }
@@ -98,6 +100,9 @@
     /* 网格布局下允许文本截断 */
 }
 
+/* 预览视口：高度就是可见行数，内容在这个框里滚。
+   不用 line-clamp 是因为滚动必须发生在这个框「内部」——
+   整个框一起位移的话，文字会溢出到卡片外面，卡片底部还会空出一块。 */
 .item-preview {
     /* 两级条目统一字号，行数各自设置 */
     font-size: var(--preview-font-size);
@@ -105,40 +110,93 @@
     color: var(--text-primary);
     font-family: var(--font-family);
 
-    /* 文本截断优化 - 使用CSS变量控制行数 */
-    display: -webkit-box;
-    -webkit-line-clamp: var(--latest-preview-lines, 5);
-
-    /* 根据需要调整行数 */
-    -webkit-box-orient: vertical;
+    display: block;
     overflow: hidden;
+    max-height: calc(var(--preview-lines, 5) * var(--preview-line-box));
+}
+
+/* 被滚动的那层文字 */
+.preview-track {
+    display: block;
+}
+
+.preview-text {
+    display: block;
     word-break: break-all;
     white-space: pre-wrap;
 }
 
-/* 历史条目：行数由设置控制，超出部分由 line-clamp 自动省略 */
-.clipboard-item.is-row .item-preview {
-    -webkit-line-clamp: var(--history-preview-lines, 1);
+/* 历史条目：行数由设置控制 */
+.clipboard-item.is-row {
+    --preview-lines: var(--history-preview-lines, 1);
 }
 
 /* --- 预览超长时的缓慢滚动 ---
    预览有行数上限，超出的内容被裁掉。鼠标停在卡片上时把内容缓缓
-   上下滚动，把裁掉的那部分露出来；移开鼠标即停。
+   移过去，把裁掉的那部分露出来；移开鼠标即停。
+
+   方向按可见行数分：
+   - 可见 1 行：文字横向排开（不换行），从右边缓缓移过来
+   - 可见多行：文字纵向缓缓移过去
 
    滚动距离由 JS 量出来后写进 --preview-scroll-distance，时长跟着
    距离走（内容越长滚得越久），不然长内容会一闪而过。 */
-@keyframes preview-scroll {
-    /* 两端各停一下，滚到头尾都不急促 */
-    0%, 15% {
+@keyframes preview-scroll-y {
+    /* 顶部只停 4%（很短），鼠标一停上来几乎立刻就动；
+       底部留 18% 的停顿，好让人读完最后一段。
+       配合 ease-out：起步就有速度，滑到末尾自然减速。 */
+    0%, 4% {
         transform: translateY(0);
     }
-    85%, 100% {
+    82%, 100% {
         transform: translateY(calc(-1 * var(--preview-scroll-distance, 0px)));
     }
 }
 
-.clipboard-item.has-overflow:hover .item-preview {
-    animation: preview-scroll var(--preview-scroll-duration, 6s) ease-in-out infinite alternate;
+.clipboard-item.scroll-vertical.has-overflow:hover .preview-track {
+    animation: preview-scroll-y var(--preview-scroll-duration, 6s) ease-out infinite alternate;
+}
+
+/* 横向无缝滚动：track 里放两份同样的内容，滚过一份时另一份正好接上，
+   中途不会露出一侧空白。 */
+.item-preview.has-marquee {
+    white-space: nowrap;
+}
+
+.item-preview.has-marquee .preview-track {
+    display: flex;
+    width: max-content;
+}
+
+.item-preview.has-marquee .preview-text {
+    flex: 0 0 auto;
+    /* 横向滚动时整行不能折行；文字里的换行符收成空格 */
+    white-space: nowrap;
+}
+
+/* 重复的那份只是给滚动接续用的，不该被选中复制 */
+.preview-text-repeat {
+    user-select: none;
+}
+
+@keyframes preview-marquee {
+    /* 一直匀速走完一份，中间不停顿：
+       停下来再走会让人觉得"卡了一下"，而横向滚动本来就该是连续的。
+       100% 时正好是第二份的开头，与下一轮的 0% 完全重合，接缝看不出来。 */
+    0% {
+        transform: translateX(0);
+    }
+    100% {
+        transform: translateX(-50%);
+    }
+}
+
+/* 横向滚动的触发条件与纵向一致：鼠标停在卡片上就滚。
+   规则挂在卡片上，而不是挂在预览框上——
+   右上角的操作栏热区压在预览框上，鼠标移过去时预览框会失去 hover，
+   滚动会莫名其妙地断掉。 */
+.clipboard-item.scroll-horizontal.has-overflow:hover .preview-track {
+    animation: preview-marquee var(--preview-scroll-duration, 8s) linear infinite;
 }
 
 /* 图片预览样式 */
@@ -206,23 +264,30 @@
 .item-actions-hotzone {
     /* 操作条高度 = 按钮高度 + 上下描边（纵向无内边距） */
     --actions-height: calc(var(--card-btn-size) + 2px);
+    /* 热区比操作条上下各多留 4px，方便鼠标瞄准 */
+    --hotzone-pad: 4px;
     position: absolute;
-    /* 与首行文字垂直居中：卡片上内边距 + (行盒 - 操作条高度) / 2 */
-    top: calc(var(--space-md) + (var(--preview-line-box) - var(--actions-height)) / 2);
-    right: 3px;
+    /* 操作条与首行文字的行盒中心对齐：
+       卡片上内边距 + (行盒 - 操作条高度) / 2，再往上抬 --hotzone-pad，
+       热区上下就各留出一点余量。
+       对单行卡片来说这一行就是全部内容，操作条也就落在卡片正中。 */
+    top: calc(
+        var(--space-md) + (var(--preview-line-box) - var(--actions-height)) / 2 - var(--hotzone-pad)
+    );
+    right: var(--space-xs);
     /* 比操作条略宽一圈，方便鼠标瞄准；
        宽度要盖住整条操作栏（最多四个按键：4×24 + 3×4 = 108px），
        否则鼠标停在按键左侧时操作栏会消失 */
     width: 120px;
-    /* 比操作条高 12px，上下各留 6px 余量 */
-    height: calc(var(--actions-height) + 12px);
+    /* 比操作条上下各多出 --hotzone-pad */
+    height: calc(var(--actions-height) + 2 * var(--hotzone-pad));
     z-index: 2;
 }
 
-/* 操作栏本体：贴在热区里（右对齐、垂直居中） */
+/* 操作栏本体：贴在热区里（右对齐、距顶 --hotzone-pad） */
 .item-actions-overlay {
     position: absolute;
-    top: 6px;
+    top: var(--hotzone-pad);
     right: 0;
     display: flex;
     gap: var(--space-xs);
