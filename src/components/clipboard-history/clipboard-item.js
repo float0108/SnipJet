@@ -148,19 +148,21 @@ export function renderClipboardItem(item, options = {}) {
       tabindex="0"`;
 
   const actionsHtml = `
-      <div class="item-actions-overlay">
-        <button class="card-btn btn-favorite ${safeData.isFavorite ? 'active' : ''}" title="${safeData.isFavorite ? t('action.unfavorite') : t('action.favorite')}" aria-label="${safeData.isFavorite ? t('action.unfavorite') : t('action.favorite')}">
-          ${safeData.isFavorite ? ICONS.favoriteFilled : ICONS.favorite}
-        </button>
-        <button class="card-btn btn-edit" title="${t('action.edit')}" aria-label="${t('action.edit')}">
-          ${ICONS.edit}
-        </button>
-        ${safeData.format !== "image" ? `<button class="card-btn btn-plain" title="${t('action.pasteAsPlainText')}" aria-label="${t('action.pasteAsPlainText')}">
-          ${ICONS.copy}
-        </button>` : ""}
-        <button class="card-btn btn-delete" title="${t('action.delete')}" aria-label="${t('action.delete')}">
-          ${ICONS.delete}
-        </button>
+      <div class="item-actions-hotzone">
+        <div class="item-actions-overlay">
+          <button class="card-btn btn-favorite ${safeData.isFavorite ? 'active' : ''}" title="${safeData.isFavorite ? t('action.unfavorite') : t('action.favorite')}" aria-label="${safeData.isFavorite ? t('action.unfavorite') : t('action.favorite')}">
+            ${safeData.isFavorite ? ICONS.favoriteFilled : ICONS.favorite}
+          </button>
+          <button class="card-btn btn-edit" title="${t('action.edit')}" aria-label="${t('action.edit')}">
+            ${ICONS.edit}
+          </button>
+          ${safeData.format !== "image" ? `<button class="card-btn btn-plain" title="${t('action.pasteAsPlainText')}" aria-label="${t('action.pasteAsPlainText')}">
+            ${ICONS.copy}
+          </button>` : ""}
+          <button class="card-btn btn-delete" title="${t('action.delete')}" aria-label="${t('action.delete')}">
+            ${ICONS.delete}
+          </button>
+        </div>
       </div>`;
 
   // 卡片外侧的元信息（均不占卡片高度）：左下角时间，右下角"字数 + 类型"

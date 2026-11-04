@@ -121,6 +121,26 @@
     -webkit-line-clamp: var(--history-preview-lines, 1);
 }
 
+/* --- 预览超长时的缓慢滚动 ---
+   预览有行数上限，超出的内容被裁掉。鼠标停在卡片上时把内容缓缓
+   上下滚动，把裁掉的那部分露出来；移开鼠标即停。
+
+   滚动距离由 JS 量出来后写进 --preview-scroll-distance，时长跟着
+   距离走（内容越长滚得越久），不然长内容会一闪而过。 */
+@keyframes preview-scroll {
+    /* 两端各停一下，滚到头尾都不急促 */
+    0%, 15% {
+        transform: translateY(0);
+    }
+    85%, 100% {
+        transform: translateY(calc(-1 * var(--preview-scroll-distance, 0px)));
+    }
+}
+
+.clipboard-item.has-overflow:hover .item-preview {
+    animation: preview-scroll var(--preview-scroll-duration, 6s) ease-in-out infinite alternate;
+}
+
 /* 图片预览样式 */
 .item-body .preview-image {
     max-width: 100%;
@@ -176,14 +196,34 @@
 }
 
 /* --- 悬浮操作栏 (绝对定位) --- */
-/* 顶到右上角：与首行文字垂直居中；卡片更高（多行预览）时自然停在右上角。 */
-.item-actions-overlay {
-    position: absolute;
+/* 悬停热区：只有卡片右上角这一小块能唤出操作栏，卡片其余部分留给
+   自身的交互（长内容缓慢滚动等），不再被操作栏的显隐打扰。
+
+   热区放在操作栏「外面」而不是里面：操作栏自己开了 overflow:hidden
+   来裁切按键色块的圆角，放进去会被裁掉；而热区是操作栏的祖先，
+   鼠标停在操作栏上时热区同样是 :hover，操作栏就不会在鼠标移到
+   按键上时突然消失。 */
+.item-actions-hotzone {
     /* 操作条高度 = 按钮高度 + 上下描边（纵向无内边距） */
     --actions-height: calc(var(--card-btn-size) + 2px);
+    position: absolute;
     /* 与首行文字垂直居中：卡片上内边距 + (行盒 - 操作条高度) / 2 */
     top: calc(var(--space-md) + (var(--preview-line-box) - var(--actions-height)) / 2);
     right: 3px;
+    /* 比操作条略宽一圈，方便鼠标瞄准；
+       宽度要盖住整条操作栏（最多四个按键：4×24 + 3×4 = 108px），
+       否则鼠标停在按键左侧时操作栏会消失 */
+    width: 120px;
+    /* 比操作条高 12px，上下各留 6px 余量 */
+    height: calc(var(--actions-height) + 12px);
+    z-index: 2;
+}
+
+/* 操作栏本体：贴在热区里（右对齐、垂直居中） */
+.item-actions-overlay {
+    position: absolute;
+    top: 6px;
+    right: 0;
     display: flex;
     gap: var(--space-xs);
     z-index: 2;
@@ -210,10 +250,10 @@
     overflow: hidden;
 }
 
-/* 操作栏只在「鼠标悬停这张卡片」时显示。
+/* 操作栏只在「鼠标停在卡片右上角的热区」时显示。
    整条规则单独成块：后面的 :has() 选择器若不被支持，只会被整条丢弃，
    不会把 hover 这条一起带走。 */
-.clipboard-item:hover .item-actions-overlay {
+.clipboard-item:has(.item-actions-hotzone:hover) .item-actions-overlay {
     opacity: 1;
     pointer-events: auto;
     transform: scale(1);

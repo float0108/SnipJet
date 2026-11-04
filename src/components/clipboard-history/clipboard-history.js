@@ -53,6 +53,9 @@ export function renderHistory(history, container, statusElement) {
     // 异步加载图片预览
     loadAllImagePreviews();
 
+    // 标记被行数上限截断的预览，悬停时缓慢滚动
+    markScrollablePreviews(container);
+
     if (statusElement) {
       statusElement.textContent = "";
     }
@@ -62,6 +65,38 @@ export function renderHistory(history, container, statusElement) {
       statusElement.textContent = "";
     }
   }
+}
+
+/**
+ * 标记预览被截断的卡片。
+ *
+ * 预览有行数上限（最新条目多行、历史条目一行），内容超出时会被
+ * line-clamp 裁掉。这里量出被裁掉的高度写进 --preview-scroll-distance，
+ * 悬停时卡片就能缓缓滚过去，把藏起来的内容露出来。
+ * @param {HTMLElement} container - 列表容器
+ */
+export function markScrollablePreviews(container) {
+  if (!container) {
+    return;
+  }
+  container.querySelectorAll(".item-preview").forEach((preview) => {
+    const card = preview.closest(".clipboard-item");
+    if (!card) {
+      return;
+    }
+    card.classList.remove("has-overflow");
+    preview.style.removeProperty("--preview-scroll-distance");
+    preview.style.removeProperty("--preview-scroll-duration");
+    // scrollHeight 是完整内容高度，clientHeight 是行数上限裁出来的高度
+    const distance = preview.scrollHeight - preview.clientHeight;
+    if (distance > 1) {
+      card.classList.add("has-overflow");
+      preview.style.setProperty("--preview-scroll-distance", `${distance}px`);
+      // 滚得越远给越久的时间，免得长内容一闪而过
+      const seconds = Math.min(3 + distance / 18, 9);
+      preview.style.setProperty("--preview-scroll-duration", `${seconds.toFixed(1)}s`);
+    }
+  });
 }
 
 /**
