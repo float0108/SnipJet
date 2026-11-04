@@ -3,7 +3,7 @@
 import {getClipboardHistory, testTauriConnection, listen} from "./tauri-api.js";
 import {parseClipboardItem} from "../utils/content-parser.js";
 import {renderClipboardItem} from "../components/clipboard-history/clipboard-item.js";
-import {renderHistory, createMockHistory, prependClipboardItem, removeClipboardItem} from "../components/clipboard-history/clipboard-history.js";
+import {renderHistory, createMockHistory, prependClipboardItem, removeClipboardItem, markScrollablePreviews} from "../components/clipboard-history/clipboard-history.js";
 import {t} from "../utils/i18n.js";
 
 /**
@@ -181,6 +181,10 @@ function updateUIWithNewItem(newItem, container, statusElement, onNewItem) {
   // 在顶部插入新项目
   if (actualItemElement) {
     container.insertBefore(actualItemElement, container.firstChild);
+
+    // 新插入的卡片不走 renderHistory，超长预览还没被标记：
+    // 悬停时不会滚动，这里补一次标记
+    markScrollablePreviews(actualItemElement);
 
     // 如果是图片，加载图片预览
     if (parsedItem.format === "image") {
