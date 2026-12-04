@@ -281,7 +281,8 @@ pub fn delete_favorite_item(
 ) -> Result<(), String> {
     let datastore = &state.datastore;
 
-    // 从收藏表删除（不影响历史表）
+    // 从收藏表取消收藏（不影响历史表）
+    // 只标记不物理删除：内容留在收藏表里，误点一次还能原样恢复
     datastore.delete_favorite_item(&id)?;
 
     // 从内存中的收藏列表移除
@@ -346,6 +347,12 @@ pub fn toggle_favorite(
                 if !favorites_lock.iter().any(|f| f.id == id) {
                     favorites_lock.push(item.clone());
                 }
+            } else if let Ok(Some(item)) = datastore.get_favorite_item(&id) {
+                // 这条已经不在历史窗口里了（历史表按条数上限清理过），
+                // 但内容还在收藏表里 —— 从那里取，别让内存里的收藏列表缺一条
+                if !favorites_lock.iter().any(|f| f.id == id) {
+                    favorites_lock.push(item);
+                }
             }
         } else {
             // 从收藏移除
@@ -392,6 +399,9 @@ pub fn load_favorites_from_db(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<ClipboardItem>, String> {
     let datastore = &state.datastore;
+    // 刷新收藏列表就是一次「确认」：把已取消收藏的墓碑行真正删掉，
+    // 收藏表里不留残留（恢复余地只保留到用户主动刷新为止）
+    datastore.purge_unfavorited()?;
     let loaded_favorites = datastore.load_favorites()?;
 
     // 更新内存中的收藏列表（内存中保留完整内容，供懒加载使用）
