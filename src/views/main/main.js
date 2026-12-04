@@ -775,7 +775,26 @@ function updateFavorites(favorites) {
 
 // 监听筛选状态变化
 function initFilterListener(container, statusElement) {
-  filterState.subscribe(() => {
+  let wasFavoritesOnly = filterState.showFavoritesOnly;
+  filterState.subscribe(async ({ showFavoritesOnly }) => {
+    // 守卫变量必须在 await 之前更新：await 期间还可能再来一次回调，
+    // 等回来再写就会把它覆盖成与真实状态相反的值，
+    // 下次切进收藏视图就不重载了。
+    const enteringFavorites = showFavoritesOnly && !wasFavoritesOnly;
+    wasFavoritesOnly = showFavoritesOnly;
+
+    // 切进收藏视图时重新从收藏表加载一次：
+    // 收藏视图里「取消收藏」的条目到这里就会消失（它已经不在收藏表里了），
+    // 后端也会顺手把那些墓碑行真正删掉。
+    // 不重载的话它会一直挂在列表上，收藏列表就跟数据库对不上了。
+    if (enteringFavorites) {
+      try {
+        const favorites = await invoke("load_favorites_from_db");
+        updateFavorites(favorites);
+      } catch (e) {
+        console.error("[initFilterListener] 重载收藏失败:", e);
+      }
+    }
     applyFilters(container, statusElement);
   });
 }
