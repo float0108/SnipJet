@@ -14,6 +14,18 @@ pub struct Database {
     conn: Arc<Mutex<Connection>>,
 }
 
+/// 被清理掉的历史行里与图片文件有关的信息。
+/// 行删除之后就查不到了，上层只能靠这里带回来的 format / content
+/// 判断某个图片文件是否已经没有任何行引用、可以删除。
+#[derive(Debug, Clone)]
+pub struct DeletedItem {
+    pub id: String,
+    pub format: ClipboardFormat,
+    /// 图片行是图片的相对路径；其余格式用不到，这里留空，
+    /// 免得清理时把大段正文一起读进内存。
+    pub content: String,
+}
+
 impl Database {
     /// 创建新的数据库连接
     pub fn new(app_data_dir: &PathBuf) -> Result<Self, String> {
@@ -303,17 +315,19 @@ impl Database {
 
     /// 按条数清理：仅保留最新的 `keep_count` 条记录。
     /// 收藏表中的项目不会被删除（即使它们对应的历史项要被清理）。
-    /// 返回被删除记录的 id 列表（用于上层清理对应的图片文件）。
+    /// 返回被删除的记录（上层要用它们的 format / content 判断图片文件能否删除）。
     pub fn delete_history_excess_by_count(
         &self,
         keep_count: usize,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<DeletedItem>, String> {
         let conn = self.conn.lock().map_err(|e| format!("Failed to lock connection: {}", e))?;
 
         // 收藏 id 集合（需要排除的历史 id）
+        // 只算真正收藏着的行：已取消收藏的墓碑行（favorited_at = 0）不再保护
+        // 对应的历史项，否则历史会一直超出 keep_count，直到墓碑被清掉。
         let favorite_ids: std::collections::HashSet<String> = {
             let mut stmt = conn
-                .prepare("SELECT id FROM favorites")
+                .prepare("SELECT id FROM favorites WHERE favorited_at > 0")
                 .map_err(|e| format!("Failed to prepare favorites query: {}", e))?;
             let rows = stmt
                 .query_map([], |row| row.get::<_, String>(0))
@@ -327,48 +341,56 @@ impl Database {
             set
         };
 
-        // 取出全部历史 id，按 timestamp DESC 排序
+        // 取出全部历史行，按 timestamp DESC 排序。
+        // content 只对图片行取（图片的 content 是相对路径，很小），
+        // 文本行的正文可能很大，清理时没必要读进来。
         let mut stmt = conn
-            .prepare("SELECT id, timestamp FROM clipboard_items ORDER BY timestamp DESC")
+            .prepare(
+                "SELECT id, timestamp, format,
+                        CASE WHEN format = 'image' THEN content ELSE '' END
+                 FROM clipboard_items ORDER BY timestamp DESC",
+            )
             .map_err(|e| format!("Failed to prepare history query: {}", e))?;
         let rows = stmt
             .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    parse_format(&row.get::<_, String>(2)?),
+                    row.get::<_, String>(3)?,
+                ))
             })
             .map_err(|e| format!("Failed to query history: {}", e))?;
 
-        let mut all: Vec<(String, i64)> = Vec::new();
+        let mut all: Vec<(String, i64, ClipboardFormat, String)> = Vec::new();
         for r in rows {
             all.push(r.map_err(|e| format!("Failed to read history row: {}", e))?);
         }
 
         // 计算需要保留的非收藏条目数
         // 收藏项永远保留，其余按时间倒序保留最新 keep_count 条
-        let non_favorite_count = all.iter().filter(|(id, _)| !favorite_ids.contains(id)).count();
+        let non_favorite_count = all.iter().filter(|(id, ..)| !favorite_ids.contains(id)).count();
         let to_delete_from_non_fav = non_favorite_count.saturating_sub(keep_count);
 
         if to_delete_from_non_fav == 0 {
             return Ok(Vec::new());
         }
 
-        let mut deleted_ids: Vec<String> = Vec::with_capacity(to_delete_from_non_fav);
-        let mut skipped = 0usize;
-        for (id, _ts) in all.iter() {
-            if favorite_ids.contains(id) {
+        let mut deleted: Vec<DeletedItem> = Vec::with_capacity(to_delete_from_non_fav);
+        for (id, _ts, format, content) in all {
+            if favorite_ids.contains(&id) {
                 continue;
             }
-            if skipped < to_delete_from_non_fav {
-                deleted_ids.push(id.clone());
-                skipped += 1;
-            } else {
+            if deleted.len() >= to_delete_from_non_fav {
                 break;
             }
+            deleted.push(DeletedItem { id, format, content });
         }
 
         // 批量执行删除
-        if !deleted_ids.is_empty() {
+        if !deleted.is_empty() {
             let placeholders = std::iter::repeat("?")
-                .take(deleted_ids.len())
+                .take(deleted.len())
                 .collect::<Vec<_>>()
                 .join(",");
             let sql = format!(
@@ -376,46 +398,56 @@ impl Database {
                 placeholders
             );
             let params: Vec<&dyn rusqlite::ToSql> =
-                deleted_ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+                deleted.iter().map(|item| &item.id as &dyn rusqlite::ToSql).collect();
             conn.execute(&sql, params.as_slice())
                 .map_err(|e| format!("Failed to delete excess history: {}", e))?;
             info!(
                 "Deleted {} history items by count (keep={})",
-                deleted_ids.len(),
+                deleted.len(),
                 keep_count
             );
         }
 
-        Ok(deleted_ids)
+        Ok(deleted)
     }
 
     /// 按时间清理：删除 timestamp 早于 cutoff_ts 的历史记录。
     /// 收藏的项目不会被删除。
-    /// 返回被删除的 id 列表。
+    /// 返回被删除的记录（上层要用它们的 format / content 判断图片文件能否删除）。
     pub fn delete_history_older_than(
         &self,
         cutoff_ts: i64,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<DeletedItem>, String> {
         let conn = self.conn.lock().map_err(|e| format!("Failed to lock connection: {}", e))?;
 
-        // 先查询出将被删除的 id 列表（用于上层清理图片文件）
+        // 先查询出将被删除的行（用于上层清理图片文件）。
+        // content 同样只对图片行取。
         let mut stmt = conn
-            .prepare("SELECT id FROM clipboard_items WHERE timestamp < ?1")
+            .prepare(
+                "SELECT id, format, CASE WHEN format = 'image' THEN content ELSE '' END
+                 FROM clipboard_items WHERE timestamp < ?1",
+            )
             .map_err(|e| format!("Failed to prepare old history query: {}", e))?;
         let rows = stmt
-            .query_map([cutoff_ts], |row| row.get::<_, String>(0))
+            .query_map([cutoff_ts], |row| {
+                Ok(DeletedItem {
+                    id: row.get(0)?,
+                    format: parse_format(&row.get::<_, String>(1)?),
+                    content: row.get(2)?,
+                })
+            })
             .map_err(|e| format!("Failed to query old history: {}", e))?;
-        let mut ids: Vec<String> = Vec::new();
+        let mut deleted: Vec<DeletedItem> = Vec::new();
         for r in rows {
-            ids.push(r.map_err(|e| format!("Failed to read old history row: {}", e))?);
+            deleted.push(r.map_err(|e| format!("Failed to read old history row: {}", e))?);
         }
 
-        if ids.is_empty() {
+        if deleted.is_empty() {
             return Ok(Vec::new());
         }
 
         let placeholders = std::iter::repeat("?")
-            .take(ids.len())
+            .take(deleted.len())
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
@@ -423,16 +455,16 @@ impl Database {
             placeholders
         );
         let params: Vec<&dyn rusqlite::ToSql> =
-            ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            deleted.iter().map(|item| &item.id as &dyn rusqlite::ToSql).collect();
         conn.execute(&sql, params.as_slice())
             .map_err(|e| format!("Failed to delete old history: {}", e))?;
         info!(
             "Deleted {} history items older than timestamp {}",
-            ids.len(),
+            deleted.len(),
             cutoff_ts
         );
 
-        Ok(ids)
+        Ok(deleted)
     }
 
     // ==================== 收藏表独立操作 ====================
@@ -442,10 +474,40 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| format!("Failed to lock connection: {}", e))?;
 
         let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM favorites WHERE id = ?1",
+            "SELECT COUNT(*) FROM favorites WHERE id = ?1 AND favorited_at > 0",
             [id],
             |row| row.get(0)
         ).map_err(|e| format!("Failed to check favorite status: {}", e))?;
+
+        Ok(count > 0)
+    }
+
+    /// 收藏表里是否还有行引用这段内容（包含已取消收藏的墓碑行）。
+    /// 图片文件名按内容哈希生成，多条记录可能共用同一个文件；墓碑行随时可能
+    /// 被 restore_favorite 复活，所以清理图片文件时必须把它也算作「仍在使用」。
+    pub fn favorites_reference_content(&self, content: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Failed to lock connection: {}", e))?;
+
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM favorites WHERE content = ?1",
+            [content],
+            |row| row.get(0)
+        ).map_err(|e| format!("Failed to check favorite content reference: {}", e))?;
+
+        Ok(count > 0)
+    }
+
+    /// 历史表里是否还有行引用这段内容。
+    /// 图片文件名按内容哈希生成，重复复制同一张图会共用同一个文件，
+    /// 所以删掉其中一条记录不代表这个文件就可以删了。
+    pub fn history_reference_content(&self, content: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Failed to lock connection: {}", e))?;
+
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM clipboard_items WHERE content = ?1",
+            [content],
+            |row| row.get(0)
+        ).map_err(|e| format!("Failed to check history content reference: {}", e))?;
 
         Ok(count > 0)
     }
@@ -496,11 +558,83 @@ impl Database {
     pub fn remove_from_favorites(&self, id: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| format!("Failed to lock connection: {}", e))?;
 
-        conn.execute("DELETE FROM favorites WHERE id = ?1", [id])
+        // 不物理删除，只把收藏时间清零，当作「已取消收藏」的标记。
+        // 内容留在收藏表里，误点一次后还能原样恢复。
+        // 物理删除会让恢复只能从历史表重新复制，而历史表按条数上限清理过，
+        // 老收藏早已不在其中 —— 那样就再也收藏不回来了。
+        conn.execute("UPDATE favorites SET favorited_at = 0 WHERE id = ?1", [id])
             .map_err(|e| format!("Failed to remove from favorites: {}", e))?;
 
         info!("Removed item {} from favorites", id);
         Ok(())
+    }
+
+    /// 复活一条被「取消收藏」标记掉的收藏（favorited_at = 0）。
+    /// 内容一直留在收藏表里，这里只需要把收藏时间刷新回当前时间，
+    /// 恢复后的排序也就自然回到「最近收藏的排最上面」。
+    /// @returns 是否确实复活了一条
+    pub fn restore_favorite(&self, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Failed to lock connection: {}", e))?;
+
+        let favorited_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+
+        let affected = conn.execute(
+            "UPDATE favorites SET favorited_at = ?2 WHERE id = ?1 AND favorited_at = 0",
+            params![id, favorited_at],
+        ).map_err(|e| format!("Failed to restore favorite: {}", e))?;
+
+        if affected > 0 {
+            info!("Restored item {} to favorites", id);
+        }
+        Ok(affected > 0)
+    }
+
+    /// 取出所有「已取消收藏」的墓碑行（favorited_at = 0）。
+    /// 上层在物理删除这些行之前需要它们的 format / content，
+    /// 好判断关联的图片文件能不能一起清掉。
+    pub fn load_unfavorited(&self) -> Result<Vec<ClipboardItem>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Failed to lock connection: {}", e))?;
+
+        let mut stmt = conn.prepare(
+            "SELECT id, format, content, preview, timestamp, word_count
+             FROM favorites WHERE favorited_at = 0"
+        ).map_err(|e| format!("Failed to prepare unfavorited query: {}", e))?;
+
+        let items = stmt.query_map([], |row| {
+            Ok(ClipboardItem {
+                id: row.get(0)?,
+                format: parse_format(&row.get::<_, String>(1)?),
+                content: row.get(2)?,
+                preview: row.get(3)?,
+                timestamp: row.get(4)?,
+                word_count: row.get::<_, i32>(5)? as usize,
+                metadata: std::collections::HashMap::new(),
+                is_favorite: false,
+            })
+        }).map_err(|e| format!("Failed to query unfavorited items: {}", e))?;
+
+        items.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to collect unfavorited items: {}", e))
+    }
+
+    /// 清掉「已取消收藏」的墓碑行（favorited_at = 0）。
+    /// 墓碑是给误点一次留的恢复余地；用户主动刷新收藏列表时，
+    /// 就该落实成真正的删除，收藏表里不留已取消的残留。
+    /// 关联的收藏元数据由外键级联删除。
+    /// @returns 清理掉的行数
+    pub fn purge_unfavorited(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Failed to lock connection: {}", e))?;
+
+        let affected = conn.execute("DELETE FROM favorites WHERE favorited_at = 0", [])
+            .map_err(|e| format!("Failed to purge unfavorited items: {}", e))?;
+
+        if affected > 0 {
+            info!("Purged {} unfavorited items from favorites", affected);
+        }
+        Ok(affected)
     }
 
     /// 加载所有收藏
@@ -512,7 +646,8 @@ impl Database {
         // 保证「最近收藏的排在最上面」在列表刷新后也不乱。
         let mut stmt = conn.prepare(
             "SELECT id, format, content, preview, timestamp, word_count
-             FROM favorites ORDER BY favorited_at DESC, rowid DESC"
+             FROM favorites WHERE favorited_at > 0
+             ORDER BY favorited_at DESC, rowid DESC"
         ).map_err(|e| format!("Failed to prepare statement: {}", e))?;
 
         let items = stmt.query_map([], |row| {
@@ -544,7 +679,9 @@ impl Database {
     pub fn delete_favorite_item(&self, id: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| format!("Failed to lock connection: {}", e))?;
 
-        conn.execute("DELETE FROM favorites WHERE id = ?1", [id])
+        // 同样只标记不物理删除（见 remove_from_favorites 的说明）：
+        // 收藏视图里的「删除」等同「取消收藏」，内容要留着才能撤销
+        conn.execute("UPDATE favorites SET favorited_at = 0 WHERE id = ?1", [id])
             .map_err(|e| format!("Failed to delete favorite item: {}", e))?;
 
         info!("Deleted favorite item {}", id);
@@ -611,7 +748,14 @@ impl Database {
             self.remove_from_favorites(id)?;
             Ok(false)
         } else {
-            // 添加收藏：从历史表复制到收藏表
+            // 优先复活收藏表里的旧行：取消收藏时内容被留了下来，
+            // 改回收藏时间即可，不必再从历史表复制。
+            // 这一步让「取消收藏后再点回来」对老收藏同样有效 ——
+            // 历史表按条数上限清理过，老收藏往往已经不在其中。
+            if self.restore_favorite(id)? {
+                return Ok(true);
+            }
+            // 收藏表里没有：从历史表复制到收藏表
             if let Some(item) = self.get_item(id)? {
                 self.add_to_favorites(&item)?;
                 Ok(true)

@@ -313,42 +313,75 @@ impl DataStore {
         self.db.load_favorites()
     }
 
+    /// 图片文件是否还被别的行引用（历史表或收藏表，含已取消收藏的墓碑行）。
+    /// 图片文件名按内容哈希生成：收藏表里的副本、其他历史行可能还在用同一张图，
+    /// 必须等最后一个引用消失才能删文件。
+    /// 查询出错时按「仍在使用」处理 —— 宁可残留一个文件，也不误删还在用的图。
+    fn image_still_referenced(&self, content: &str) -> bool {
+        self.db.history_reference_content(content).unwrap_or(true)
+            || self.db.favorites_reference_content(content).unwrap_or(true)
+    }
+
     /// 从历史表删除单个项目（不影响收藏表）
     pub fn delete_item(&self, id: &str) -> Result<(), String> {
-        // 先获取条目信息，检查是否是图片类型
-        if let Some(item) = self.db.get_item(id)? {
-            // 如果是图片类型，删除图片文件
-            if matches!(item.format, crate::common::models::ClipboardFormat::Image) {
+        // 先取条目信息：行删掉之后就查不到它是不是图片、文件在哪了
+        let item = self.db.get_item(id)?;
+
+        // 从历史表删除（不影响收藏表）
+        self.db.delete_item(id)?;
+
+        // 图片文件要等最后一个引用消失才删：收藏表里的副本、其他历史行
+        // 都可能还在用同一张图
+        if let Some(item) = item {
+            if matches!(item.format, crate::common::models::ClipboardFormat::Image)
+                && !self.image_still_referenced(&item.content)
+            {
                 if let Err(e) = self.delete_image(&item.content) {
-                    // 记录错误但继续删除数据库记录
+                    // 记录错误但不再回滚：数据库记录已经删掉了
                     log::warn!("Failed to delete image file: {}", e);
                 }
             }
         }
 
-        // 从历史表删除（不影响收藏表）
-        self.db.delete_item(id)
+        Ok(())
     }
 
-    /// 从收藏表删除单个项目（不影响历史表）
-    pub fn delete_favorite_item(&self, id: &str) -> Result<(), String> {
-        // 先获取收藏项信息，检查是否是图片类型
-        if let Some(item) = self.db.get_favorite_item(id)? {
-            // 如果是图片类型，需要特别处理（收藏和历史可能共享同一张图片）
-            // 检查历史表中是否还有引用同一张图片的项
-            if matches!(item.format, crate::common::models::ClipboardFormat::Image) {
-                // 只有当历史表中也没有使用这张图片时，才删除图片文件
-                let history = self.db.load_clipboard_history()?;
-                let still_in_use = history.iter().any(|h| h.content == item.content);
-                if !still_in_use {
-                    if let Err(e) = self.delete_image(&item.content) {
-                        log::warn!("Failed to delete image file: {}", e);
-                    }
+    /// 从收藏表取单个项目（含已取消收藏、但内容仍保留的行）
+    pub fn get_favorite_item(&self, id: &str) -> Result<Option<ClipboardItem>, String> {
+        self.db.get_favorite_item(id)
+    }
+
+    /// 清掉收藏表里的墓碑行（已取消收藏、但内容还留着）
+    pub fn purge_unfavorited(&self) -> Result<usize, String> {
+        // 先记下墓碑行：物理删除之后就不知道它们的图片文件在哪了
+        let tombstones = self.db.load_unfavorited()?;
+        let purged = self.db.purge_unfavorited()?;
+
+        if purged == 0 {
+            return Ok(0);
+        }
+
+        // 墓碑行里的图片：收藏表里已经没有引用了，历史表可能还在用同一张图
+        for item in tombstones
+            .iter()
+            .filter(|item| matches!(item.format, crate::common::models::ClipboardFormat::Image))
+        {
+            if !self.image_still_referenced(&item.content) {
+                if let Err(e) = self.delete_image(&item.content) {
+                    log::warn!("Failed to delete image file during purge: {}", e);
                 }
             }
         }
 
-        // 从收藏表删除
+        Ok(purged)
+    }
+
+    /// 从收藏表取消收藏（不影响历史表）
+    pub fn delete_favorite_item(&self, id: &str) -> Result<(), String> {
+        // 只标记不物理删除：内容留在收藏表里，误点一次还能原样恢复。
+        // 图片文件也必须留着 —— 这条行随时可能被 restore_favorite 复活，
+        // 文件提前删掉的话，恢复回来的收藏会是一张加载失败的图。
+        // 文件清理统一挪到 purge_unfavorited 真正删行时做。
         self.db.delete_favorite_item(id)
     }
 
@@ -371,25 +404,19 @@ impl DataStore {
     /// 按条数清理：仅保留最新 keep_count 条历史（收藏项始终保留）。
     /// 返回删除的非收藏条目数量。
     pub fn clean_history_by_count(&self, keep_count: usize) -> Result<usize, String> {
-        let deleted_ids = self.db.delete_history_excess_by_count(keep_count)?;
-        let deleted_count = deleted_ids.len();
+        let deleted = self.db.delete_history_excess_by_count(keep_count)?;
+        let deleted_count = deleted.len();
         if deleted_count == 0 {
             return Ok(0);
         }
 
-        // 对于被删除的项，如果它们是图片且收藏表中不再引用同一张图片，才删除图片文件
-        // 这里采用保守策略：仅在被删除 id 列表里查找图片格式
-        for id in &deleted_ids {
-            if let Ok(Some(item)) = self.db.get_item(id) {
-                if matches!(item.format, crate::common::models::ClipboardFormat::Image) {
-                    // 检查收藏表中是否还有引用同一 content 的项
-                    let favorites = self.db.load_favorites().unwrap_or_default();
-                    let still_in_use = favorites.iter().any(|f| f.content == item.content);
-                    if !still_in_use {
-                        if let Err(e) = self.delete_image(&item.content) {
-                            log::warn!("Failed to delete image file during count cleanup: {}", e);
-                        }
-                    }
+        // 行已经删掉了，format / content 只能靠删除时带回来的信息
+        for item in &deleted {
+            if matches!(item.format, crate::common::models::ClipboardFormat::Image)
+                && !self.image_still_referenced(&item.content)
+            {
+                if let Err(e) = self.delete_image(&item.content) {
+                    log::warn!("Failed to delete image file during count cleanup: {}", e);
                 }
             }
         }
@@ -403,22 +430,19 @@ impl DataStore {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let cutoff_ms = now_ms - days * 24 * 60 * 60 * 1000;
 
-        let deleted_ids = self.db.delete_history_older_than(cutoff_ms)?;
-        let deleted_count = deleted_ids.len();
+        let deleted = self.db.delete_history_older_than(cutoff_ms)?;
+        let deleted_count = deleted.len();
         if deleted_count == 0 {
             return Ok(0);
         }
 
-        for id in &deleted_ids {
-            if let Ok(Some(item)) = self.db.get_item(id) {
-                if matches!(item.format, crate::common::models::ClipboardFormat::Image) {
-                    let favorites = self.db.load_favorites().unwrap_or_default();
-                    let still_in_use = favorites.iter().any(|f| f.content == item.content);
-                    if !still_in_use {
-                        if let Err(e) = self.delete_image(&item.content) {
-                            log::warn!("Failed to delete image file during age cleanup: {}", e);
-                        }
-                    }
+        // 同上：format / content 靠删除时带回来的信息
+        for item in &deleted {
+            if matches!(item.format, crate::common::models::ClipboardFormat::Image)
+                && !self.image_still_referenced(&item.content)
+            {
+                if let Err(e) = self.delete_image(&item.content) {
+                    log::warn!("Failed to delete image file during age cleanup: {}", e);
                 }
             }
         }
