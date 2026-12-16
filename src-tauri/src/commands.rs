@@ -1613,6 +1613,8 @@ pub async fn save_settings(
     settings: serde_json::Value,
 ) -> Result<(), String> {
     let datastore = state.datastore.clone();
+    // 保存成功后同步刷新内存中的解密器配置，新密钥/开关立即生效
+    let decryptor_settings = settings.clone();
 
     // 将同步 I/O 操作放到 spawn_blocking 中执行
     tokio::task::spawn_blocking(move || {
@@ -1621,6 +1623,8 @@ pub async fn save_settings(
     })
     .await
     .map_err(|e| format!("Task join error: {}", e))??;
+
+    crate::decryptors::apply_settings(&decryptor_settings);
 
     info!("Settings saved successfully");
     Ok(())

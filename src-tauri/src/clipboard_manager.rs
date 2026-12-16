@@ -145,9 +145,31 @@ impl ClipboardManager {
         // --- 优先级 1: HTML ---
         if let Ok(html) = self.ctx.get_html() {
             if !html.trim().is_empty() {
-                // 先修复未闭合的 HTML 标签，再计算 hash（确保 hash 和内容一致）
+                // 先修复未闭合的 HTML 标签，确保后续 hash 和内容一致
                 let fixed_html = ClipboardItem::fix_unclosed_html_tags(&html);
-                let hash = Self::generate_hash(fixed_html.as_bytes());
+
+                // 若内容是加密 HTML（如飞书 lark-paste-protect）且命中了已启用的解密器，
+                // 直接按解密出的明文入库（格式由解密结果决定）；否则按原 HTML 入库。
+                let (item, hash) = match crate::decryptors::try_decrypt(&fixed_html) {
+                    Some(decoded) => {
+                        let hash = Self::generate_hash(decoded.content.as_bytes());
+                        let item = match decoded.format {
+                            crate::decryptors::DecodedFormat::Html => {
+                                ClipboardItem::new_html(&decoded.content, &hash)
+                            }
+                            crate::decryptors::DecodedFormat::Plain => {
+                                ClipboardItem::new_text(&decoded.content, &hash)
+                            }
+                        };
+                        (item, hash)
+                    }
+                    None => {
+                        let hash = Self::generate_hash(fixed_html.as_bytes());
+                        // models.rs 会自动处理预览，去掉标签显示 "[HTML] xxx"
+                        let item = ClipboardItem::new_html(&fixed_html, &hash);
+                        (item, hash)
+                    }
+                };
 
                 // 立即更新 last_hash，防止竞态条件
                 self.last_hash = hash.clone();
@@ -159,8 +181,6 @@ impl ClipboardManager {
                 // 更新时间戳和 HTML 标志
                 self.last_event_time = now;
                 self.last_event_has_html = true;
-                // models.rs 会自动处理预览，去掉标签显示 "[HTML] xxx"
-                let item = ClipboardItem::new_html(&fixed_html, &hash);
                 self.process_new_item(item);
                 return;
             }

@@ -90,6 +90,12 @@ function getDefaultSettings() {
       enabled: false,
       port: 3000,
     },
+    decryptors: {
+      enabled: false,
+      keys: {
+        lark: "",
+      },
+    },
   };
 }
 
@@ -559,6 +565,16 @@ export async function updateAdvancedSettings() {
 
   if (mcpPort) {
     mcpPort.value = settings.mcp?.port ?? 3000;
+  }
+
+  // 剪贴板 HTML 解密器：启用开关与飞书密钥
+  const decryptorsEnabled = document.getElementById("decryptors-enabled");
+  const decryptorLarkKey = document.getElementById("decryptor-lark-key");
+  if (decryptorsEnabled) {
+    decryptorsEnabled.checked = settings.decryptors?.enabled ?? false;
+  }
+  if (decryptorLarkKey) {
+    decryptorLarkKey.value = settings.decryptors?.keys?.lark ?? "";
   }
 
   // 获取 MCP 服务状态
@@ -1066,6 +1082,27 @@ export function bindSettingsListeners() {
       const clamped = Math.min(MCP_PORT_MAX, Math.max(MCP_PORT_MIN, port));
       if (this.value !== String(clamped)) this.value = String(clamped);
       settings.mcp.port = clamped;
+    });
+  }
+
+  // 监听剪贴板 HTML 解密器设置变化
+  const decryptorsEnabled = document.getElementById("decryptors-enabled");
+  if (decryptorsEnabled) {
+    decryptorsEnabled.addEventListener("change", function () {
+      if (!settings.decryptors) settings.decryptors = {};
+      settings.decryptors.enabled = this.checked;
+    });
+  }
+
+  const decryptorLarkKey = document.getElementById("decryptor-lark-key");
+  if (decryptorLarkKey) {
+    decryptorLarkKey.addEventListener("change", function () {
+      if (!settings.decryptors) settings.decryptors = {};
+      if (!settings.decryptors.keys) settings.decryptors.keys = {};
+      // 密钥里混入空格/换行会导致后端校验失败，落库前去掉所有空白
+      const key = this.value.replace(/\s+/g, "");
+      if (this.value !== key) this.value = key;
+      settings.decryptors.keys.lark = key;
     });
   }
 }

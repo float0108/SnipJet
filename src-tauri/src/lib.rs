@@ -64,6 +64,7 @@ mod clipboard_manager;
 mod commands;
 mod common;
 mod core;
+mod decryptors;
 mod generators;
 mod mcp;
 
@@ -184,6 +185,9 @@ where
             match load_all_data(&state_for_setup.datastore) {
                 Ok((loaded_history, loaded_settings, _text_expand_rules)) => {
                     info!("Loaded {} history items from storage", loaded_history.len());
+
+                    // 剪贴板 HTML 解密器配置：启用开关与密钥（后续保存设置时同步刷新）
+                    crate::decryptors::apply_settings(&loaded_settings);
 
                     // 预览字符上限：先按设置刷新磁盘上的存量预览，再让内存使用刷新后的数据
                     let preview_chars = loaded_settings.get("interface")

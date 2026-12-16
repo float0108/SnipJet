@@ -605,6 +605,12 @@ impl DataStore {
             "mcp": {
                 "enabled": false,
                 "port": 3000
+            },
+            "decryptors": {
+                "enabled": false,
+                "keys": {
+                    "lark": ""
+                }
             }
         })
     }
