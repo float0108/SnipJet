@@ -71,6 +71,9 @@ tauri-plugin-dialog = "2"
 # Windows 上以命名互斥体 {identifier}-sim 判定实例身份，
 # 所以 dev 与安装版要共存，必须在 dev 下换 identifier（见 tauri.dev.conf.json）。
 tauri-plugin-single-instance = "2"
+# 剪贴板 HTML 解密器（飞书 lark-paste-protect 等）：AES-CBC + PKCS7
+aes = "0.8"
+cbc = "0.1"
 
 # 仅在Windows平台下添加windows依赖
 [target.'cfg(windows)'.dependencies]

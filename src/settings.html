@@ -975,6 +975,42 @@
 
           <div class="setting-divider"></div>
 
+          <div class="setting-section-title" data-i18n="settings.blocks.decryptors"></div>
+          <div class="setting-description block" data-i18n="settings.advanced.decryptorsIntro"></div>
+
+          <div class="setting-item">
+            <div class="setting-info">
+              <div class="setting-label" data-i18n="settings.advanced.decryptorsEnabled"></div>
+              <div class="setting-description" data-i18n="settings.advanced.decryptorsEnabledDesc"></div>
+            </div>
+            <div class="setting-control">
+              <label class="toggle-switch">
+                <input type="checkbox" id="decryptors-enabled" />
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="setting-item" id="decryptor-lark-key-item">
+            <div class="setting-info">
+              <div class="setting-label" data-i18n="settings.advanced.decryptorLarkKey"></div>
+              <div class="setting-description" data-i18n="settings.advanced.decryptorLarkKeyDesc"></div>
+            </div>
+            <div class="setting-control">
+              <input
+                type="text"
+                class="text-input"
+                id="decryptor-lark-key"
+                spellcheck="false"
+                autocomplete="off"
+                placeholder="64 位十六进制 AES 密钥"
+                data-i18n-placeholder="settings.advanced.decryptorLarkKeyPlaceholder"
+              />
+            </div>
+          </div>
+
+          <div class="setting-divider"></div>
+
           <div class="setting-section-title" data-i18n="settings.blocks.performance"></div>
           <div class="setting-item">
             <div class="setting-info">
