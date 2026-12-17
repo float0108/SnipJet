@@ -67,6 +67,7 @@ mod core;
 mod decryptors;
 mod generators;
 mod mcp;
+mod sync;
 
 /// 加载 PNG 图标文件并转换为 Tauri Image
 fn load_icon(path: &std::path::Path) -> Result<tauri::image::Image<'static>, Box<dyn std::error::Error>> {
@@ -438,6 +439,9 @@ where
                 }
             }
 
+            // 初始化多端同步：读取配置、按需启动同步服务端与后台同步任务
+            crate::sync::init(&state_for_setup);
+
             // 创建托盘图标 - 使用 32x32 图标以确保在 Windows 上显示清晰
             let quit = MenuItem::with_id(app, "quit", "退出程序", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&quit])?;
@@ -545,6 +549,8 @@ where
             commands::start_mcp_service,
             commands::stop_mcp_service,
             commands::restart_mcp_service,
+            commands::get_sync_status,
+            commands::sync_now,
             commands::copy_markdown_as_docx,
             commands::update_history_cleanup,
             commands::update_preview_max_chars,

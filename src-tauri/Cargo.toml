@@ -1,6 +1,6 @@
 [package]
 name = "snipjet-backend"
-version = "0.2.4"
+version = "0.2.5"
 description = "SnipJet clipboard manager backend"
 authors = ["you"]
 license = ""
@@ -55,6 +55,8 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 rmcp = { version = "0.1", features = ["server", "macros", "transport-sse-server"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
+# 多端同步的 HTTP 服务端（与 rmcp 传递依赖同一版本，复用现有依赖图）
+axum = "0.8"
 dirs = "5"
 encoding_rs = "0.8"
 # 更新检查：访问 GitHub Releases API 与下载安装包。

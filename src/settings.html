@@ -922,6 +922,176 @@
               />
             </div>
           </div>
+
+          <div class="setting-divider"></div>
+
+          <div class="setting-section-title" data-i18n="settings.blocks.sync"></div>
+          <div class="setting-description block" data-i18n="settings.storage.syncIntro"></div>
+
+          <div class="setting-item">
+            <div class="setting-info">
+              <div class="setting-label" data-i18n="settings.storage.syncEnabled"></div>
+              <div class="setting-description" data-i18n="settings.storage.syncEnabledDesc"></div>
+            </div>
+            <div class="setting-control">
+              <label class="toggle-switch">
+                <input type="checkbox" id="sync-enabled" />
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="setting-item" id="sync-server-port-item">
+            <div class="setting-info">
+              <div class="setting-label" data-i18n="settings.storage.syncServerPort"></div>
+              <div class="setting-description" data-i18n="settings.storage.syncServerPortDesc"></div>
+            </div>
+            <div class="setting-control">
+              <input
+                type="number"
+                class="number-input"
+                id="sync-server-port"
+                min="1024"
+                max="65535"
+                step="1"
+              />
+            </div>
+          </div>
+
+          <div class="setting-item" id="sync-remote-host-item">
+            <div class="setting-info">
+              <div class="setting-label" data-i18n="settings.storage.syncRemoteHost"></div>
+              <div class="setting-description" data-i18n="settings.storage.syncRemoteHostDesc"></div>
+            </div>
+            <div class="setting-control">
+              <input
+                type="text"
+                class="text-input"
+                id="sync-remote-host"
+                spellcheck="false"
+                autocomplete="off"
+                placeholder="127.0.0.1"
+              />
+            </div>
+          </div>
+
+          <div class="setting-item" id="sync-remote-port-item">
+            <div class="setting-info">
+              <div class="setting-label" data-i18n="settings.storage.syncRemotePort"></div>
+              <div class="setting-description" data-i18n="settings.storage.syncRemotePortDesc"></div>
+            </div>
+            <div class="setting-control">
+              <input
+                type="number"
+                class="number-input"
+                id="sync-remote-port"
+                min="1024"
+                max="65535"
+                step="1"
+              />
+            </div>
+          </div>
+
+          <div class="setting-item" id="sync-proxy-item">
+            <div class="setting-info">
+              <div class="setting-label" data-i18n="settings.storage.syncProxy"></div>
+              <div class="setting-description" data-i18n="settings.storage.syncProxyDesc"></div>
+            </div>
+            <div class="setting-control">
+              <input
+                type="text"
+                class="text-input"
+                id="sync-proxy"
+                spellcheck="false"
+                autocomplete="off"
+                placeholder="http://127.0.0.1:7890"
+              />
+            </div>
+          </div>
+
+          <div class="setting-item" id="sync-mode-item">
+            <div class="setting-info">
+              <div class="setting-label" data-i18n="settings.storage.syncMode"></div>
+              <div class="setting-description" data-i18n="settings.storage.syncModeDesc"></div>
+            </div>
+            <div class="setting-control">
+              <select class="select-input" id="sync-mode">
+                <option value="interval" data-i18n="settings.storage.syncModeInterval"></option>
+                <option value="event" data-i18n="settings.storage.syncModeEvent"></option>
+              </select>
+            </div>
+          </div>
+
+          <div class="setting-item" id="sync-interval-item">
+            <div class="setting-info">
+              <div class="setting-label" data-i18n="settings.storage.syncInterval"></div>
+              <div class="setting-description" data-i18n="settings.storage.syncIntervalDesc"></div>
+            </div>
+            <div class="setting-control">
+              <input
+                type="number"
+                class="number-input"
+                id="sync-interval-secs"
+                min="1"
+                max="86400"
+                step="1"
+              />
+            </div>
+          </div>
+
+          <div class="setting-item" id="sync-event-item">
+            <div class="setting-info">
+              <div class="setting-label" data-i18n="settings.storage.syncEventThreshold"></div>
+              <div class="setting-description" data-i18n="settings.storage.syncEventThresholdDesc"></div>
+            </div>
+            <div class="setting-control">
+              <input
+                type="number"
+                class="number-input"
+                id="sync-event-threshold"
+                min="1"
+                max="1000"
+                step="1"
+              />
+            </div>
+          </div>
+
+          <div class="setting-item" id="sync-max-items-item">
+            <div class="setting-info">
+              <div class="setting-label" data-i18n="settings.storage.syncMaxItems"></div>
+              <div class="setting-description" data-i18n="settings.storage.syncMaxItemsDesc"></div>
+            </div>
+            <div class="setting-control">
+              <input
+                type="number"
+                class="number-input"
+                id="sync-remote-max-items"
+                min="1"
+                max="100000"
+                step="10"
+              />
+            </div>
+          </div>
+
+          <div class="setting-item" id="sync-status-item">
+            <div class="setting-info">
+              <div class="setting-label" data-i18n="settings.storage.syncStatus"></div>
+              <div class="setting-description" id="sync-status-text"></div>
+            </div>
+            <div class="setting-control">
+              <span
+                id="sync-status"
+                class="status-badge status-stopped"
+                data-i18n="settings.storage.syncStopped"
+              ></span>
+              <button
+                type="button"
+                class="reset-btn sync-now-btn"
+                id="sync-now-btn"
+                data-i18n="settings.storage.syncNow"
+              ></button>
+            </div>
+          </div>
         </div>
 
         <!-- 高级 -->

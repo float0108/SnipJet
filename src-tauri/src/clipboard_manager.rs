@@ -89,6 +89,9 @@ impl ClipboardManager {
             return;
         }
 
+        // 记录一次复制事件（按复制次数同步模式下由此驱动）
+        crate::sync::record_copy_event();
+
         // 3. 发送全量状态给前端
         //    列表只推送预览与元数据（文本类格式的 content 置空），
         //    避免单条超大内容在 IPC 上全量传输、解析导致界面卡死；

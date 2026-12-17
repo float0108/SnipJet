@@ -313,6 +313,11 @@ impl DataStore {
         self.db.load_favorites()
     }
 
+    /// 把条目写入收藏表（多端同步合并新增收藏时使用）
+    pub fn add_to_favorites(&self, item: &ClipboardItem) -> Result<(), String> {
+        self.db.add_to_favorites(item)
+    }
+
     /// 图片文件是否还被别的行引用（历史表或收藏表，含已取消收藏的墓碑行）。
     /// 图片文件名按内容哈希生成：收藏表里的副本、其他历史行可能还在用同一张图，
     /// 必须等最后一个引用消失才能删文件。

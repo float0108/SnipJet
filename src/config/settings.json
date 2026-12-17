@@ -39,6 +39,17 @@
     "enabled": false,
     "port": 3000
   },
+  "sync": {
+    "enabled": false,
+    "server_port": 3210,
+    "remote_host": "127.0.0.1",
+    "remote_port": 3210,
+    "proxy": "",
+    "mode": "interval",
+    "interval_secs": 60,
+    "event_threshold": 5,
+    "remote_max_items": 500
+  },
   "decryptors": {
     "enabled": false,
     "keys": {

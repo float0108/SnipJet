@@ -1,6 +1,7 @@
 // 文本扩展规则管理
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { log, error } from "../../utils/logger.js";
 import { renderEmptyState } from "../../components/empty-state/empty-state.js";
 import { t, loadLocaleFromSettings, applyI18n } from "../../utils/i18n.js";
@@ -647,3 +648,13 @@ function escapeHtml(text) {
 window.closeWindow = closeWindow;
 window.saveRules = saveRules;
 window.cancelChanges = cancelChanges;
+
+// 多端同步更新：无未保存修改时自动重新加载规则
+listen("sync-updated", async () => {
+  const dirty = JSON.stringify(rules) !== JSON.stringify(originalRules);
+  if (dirty) {
+    console.log("[expander] 收到同步更新，但存在未保存修改，跳过自动刷新");
+    return;
+  }
+  await loadRules();
+}).catch((err) => console.error("[expander] 同步刷新监听失败:", err));

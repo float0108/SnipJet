@@ -958,6 +958,21 @@ async function init() {
     console.error("事件监听失败:", error);
   }
 
+  // 监听多端同步更新事件：收藏可能被远端合并新增，重载收藏后重绘列表
+  try {
+    await listen("sync-updated", async () => {
+      try {
+        const favorites = await invoke("load_favorites_from_db");
+        updateFavorites(favorites);
+      } catch (e) {
+        console.error("[sync-updated] 重载收藏失败:", e);
+      }
+      await applyFilters(container, statusElement);
+    });
+  } catch (error) {
+    console.error("同步更新事件监听失败:", error);
+  }
+
   // 监听导航剪贴板事件
   try {
     await listen("navigate-clipboard", (event) => {

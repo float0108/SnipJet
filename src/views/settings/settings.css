@@ -694,6 +694,23 @@ body {
   cursor: default;
 }
 
+/* 多端同步：「立即同步」按钮为文字按钮，复用 reset-btn 的视觉 */
+.sync-now-btn {
+  width: auto;
+  padding: 0 var(--space-lg);
+  font-size: var(--font-size-xs);
+  white-space: nowrap;
+}
+
+#sync-proxy,
+#sync-remote-host {
+  width: 180px;
+}
+
+#sync-status-text {
+  word-break: break-all;
+}
+
 /* 自启动状态：注册路径（过长时换行，完整可见） */
 .startup-path {
   min-width: 0;

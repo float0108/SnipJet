@@ -1625,6 +1625,8 @@ pub async fn save_settings(
     .map_err(|e| format!("Task join error: {}", e))??;
 
     crate::decryptors::apply_settings(&decryptor_settings);
+    // 同步设置变更后立即生效：启停/换端口重启同步服务端，后台任务读取新配置
+    crate::sync::apply_settings(&decryptor_settings, state.inner());
 
     info!("Settings saved successfully");
     Ok(())
@@ -2161,6 +2163,25 @@ pub async fn restart_mcp_service(
 
     // 再启动
     start_mcp_service(app_handle, state, port).await
+}
+
+// --- 多端同步命令 ---
+
+/// 获取多端同步状态（服务端是否运行、上次同步时间与结果）
+#[tauri::command]
+pub fn get_sync_status() -> Result<serde_json::Value, String> {
+    Ok(crate::sync::status_json())
+}
+
+/// 立即执行一次多端同步
+#[tauri::command]
+pub async fn sync_now(state: State<'_, Arc<AppState>>) -> Result<serde_json::Value, String> {
+    let summary = crate::sync::perform_sync(state.inner().clone()).await?;
+    Ok(serde_json::json!({
+        "history": summary.history,
+        "favorites": summary.favorites,
+        "text_expand": summary.text_expand,
+    }))
 }
 
 // --- Markdown to Docx via Pandoc ---

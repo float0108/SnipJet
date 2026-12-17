@@ -90,6 +90,18 @@ function getDefaultSettings() {
       enabled: false,
       port: 3000,
     },
+    // 多端同步（剪贴板历史 / 收藏 / 文本扩展规则合并）
+    sync: {
+      enabled: false,
+      server_port: 3210,
+      remote_host: "127.0.0.1",
+      remote_port: 3210,
+      proxy: "",
+      mode: "interval",
+      interval_secs: 60,
+      event_threshold: 5,
+      remote_max_items: 500,
+    },
     decryptors: {
       enabled: false,
       keys: {
@@ -208,6 +220,13 @@ export async function loadSettings() {
         ) {
           settings.interface.theme = getResolvedTheme();
         }
+      }
+
+      // 为缺失字段的多端同步配置补齐默认值（老版本设置文件没有 sync 字段）
+      const defaultSync = getDefaultSettings().sync;
+      settings.sync = { ...defaultSync, ...(settings.sync || {}) };
+      if (settings.sync.mode !== "event") {
+        settings.sync.mode = "interval";
       }
 
       console.log("设置加载成功:", settings);
@@ -530,6 +549,31 @@ export function updateStorageSettings() {
 
   // 联动显示：根据开关状态显示/隐藏对应输入项
   updateCleanupVisibility();
+
+  // 多端同步配置回显
+  const sync = settings.sync || {};
+  const syncEnabled = document.getElementById("sync-enabled");
+  const syncServerPort = document.getElementById("sync-server-port");
+  const syncRemoteHost = document.getElementById("sync-remote-host");
+  const syncRemotePort = document.getElementById("sync-remote-port");
+  const syncProxy = document.getElementById("sync-proxy");
+  const syncMode = document.getElementById("sync-mode");
+  const syncInterval = document.getElementById("sync-interval-secs");
+  const syncEventThreshold = document.getElementById("sync-event-threshold");
+  const syncMaxItems = document.getElementById("sync-remote-max-items");
+
+  if (syncEnabled) syncEnabled.checked = !!sync.enabled;
+  if (syncServerPort) syncServerPort.value = sync.server_port ?? 3210;
+  if (syncRemoteHost) syncRemoteHost.value = sync.remote_host ?? "127.0.0.1";
+  if (syncRemotePort) syncRemotePort.value = sync.remote_port ?? 3210;
+  if (syncProxy) syncProxy.value = sync.proxy ?? "";
+  if (syncMode) syncMode.value = sync.mode === "event" ? "event" : "interval";
+  if (syncInterval) syncInterval.value = sync.interval_secs ?? 60;
+  if (syncEventThreshold) syncEventThreshold.value = sync.event_threshold ?? 5;
+  if (syncMaxItems) syncMaxItems.value = sync.remote_max_items ?? 500;
+
+  updateSyncVisibility();
+  renderSyncStatus();
 }
 
 // 根据开关状态显示/隐藏清理阈值输入框
@@ -544,6 +588,157 @@ function updateCleanupVisibility() {
   }
   if (ageItem && ageEnabled) {
     ageItem.style.display = ageEnabled.checked ? "flex" : "none";
+  }
+}
+
+// 多端同步：按启用状态与同步模式显示/隐藏配置项
+function updateSyncVisibility() {
+  const enabledEl = document.getElementById("sync-enabled");
+  const enabled = !!enabledEl?.checked;
+  const modeEl = document.getElementById("sync-mode");
+  const mode = modeEl?.value === "event" ? "event" : "interval";
+
+  const toggle = (id, show) => {
+    const el = document.getElementById(id);
+    if (el) el.style.display = show ? "flex" : "none";
+  };
+
+  toggle("sync-server-port-item", enabled);
+  toggle("sync-remote-host-item", enabled);
+  toggle("sync-remote-port-item", enabled);
+  toggle("sync-proxy-item", enabled);
+  toggle("sync-mode-item", enabled);
+  toggle("sync-interval-item", enabled && mode === "interval");
+  toggle("sync-event-item", enabled && mode === "event");
+  toggle("sync-max-items-item", enabled);
+  toggle("sync-status-item", enabled);
+}
+
+// 多端同步：回显服务端运行状态与上次同步结果
+async function renderSyncStatus() {
+  const badge = document.getElementById("sync-status");
+  const text = document.getElementById("sync-status-text");
+  if (!badge) return;
+
+  try {
+    const status = await invoke("get_sync_status");
+    if (status.server_running) {
+      badge.textContent = t("settings.storage.syncRunning");
+      badge.className = "status-badge status-running";
+    } else {
+      badge.textContent = t("settings.storage.syncStopped");
+      badge.className = "status-badge status-stopped";
+    }
+
+    if (text) {
+      const parts = [];
+      if (status.server_running) {
+        parts.push(
+          t("settings.storage.syncPanelHint").replace("{port}", status.server_port)
+        );
+      }
+      if (status.last_message) {
+        parts.push(status.last_message);
+      } else if (status.enabled) {
+        parts.push(
+          t("settings.storage.syncTargetHint")
+            .replace("{host}", status.remote_host || "127.0.0.1")
+            .replace("{port}", status.remote_port)
+        );
+      }
+      text.textContent = parts.join(" · ");
+    }
+  } catch (e) {
+    console.error("获取同步状态失败:", e);
+    badge.textContent = t("settings.storage.syncStopped");
+    badge.className = "status-badge status-stopped";
+  }
+}
+
+// 绑定多端同步配置项的输入监听
+function bindSyncListeners() {
+  const ensureSync = () => {
+    if (!settings.sync) settings.sync = getDefaultSettings().sync;
+    return settings.sync;
+  };
+  const bindNumber = (id, key, fallback, min, max) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener("change", function () {
+      const sync = ensureSync();
+      const value = parseInt(this.value, 10);
+      const parsed = Number.isFinite(value)
+        ? Math.min(max, Math.max(min, value))
+        : fallback;
+      this.value = parsed;
+      sync[key] = parsed;
+    });
+  };
+
+  const syncEnabled = document.getElementById("sync-enabled");
+  if (syncEnabled) {
+    syncEnabled.addEventListener("change", function () {
+      ensureSync().enabled = this.checked;
+      updateSyncVisibility();
+    });
+  }
+
+  bindNumber("sync-server-port", "server_port", 3210, 1024, 65535);
+  bindNumber("sync-remote-port", "remote_port", 3210, 1024, 65535);
+  bindNumber("sync-interval-secs", "interval_secs", 60, 1, 86400);
+  bindNumber("sync-event-threshold", "event_threshold", 5, 1, 1000);
+  bindNumber("sync-remote-max-items", "remote_max_items", 500, 1, 100000);
+
+  const syncRemoteHost = document.getElementById("sync-remote-host");
+  if (syncRemoteHost) {
+    syncRemoteHost.addEventListener("input", function () {
+      ensureSync().remote_host = this.value.trim();
+    });
+  }
+
+  const syncProxy = document.getElementById("sync-proxy");
+  if (syncProxy) {
+    syncProxy.addEventListener("input", function () {
+      ensureSync().proxy = this.value.trim();
+    });
+  }
+
+  const syncMode = document.getElementById("sync-mode");
+  if (syncMode) {
+    syncMode.addEventListener("change", function () {
+      ensureSync().mode = this.value === "event" ? "event" : "interval";
+      updateSyncVisibility();
+    });
+  }
+
+  const syncNowBtn = document.getElementById("sync-now-btn");
+  if (syncNowBtn) {
+    syncNowBtn.addEventListener("click", async () => {
+      syncNowBtn.disabled = true;
+      const { showNotification } = await import("./ui.js");
+      if (!ensureSync().enabled) {
+        syncNowBtn.disabled = false;
+        showNotification(t("settings.storage.syncDisabledToast"));
+        return;
+      }
+      try {
+        const result = await invoke("sync_now");
+        showNotification(
+          t("settings.storage.syncSuccessToast")
+            .replace("{history}", result.history)
+            .replace("{favorites}", result.favorites)
+            .replace("{expand}", result.text_expand)
+        );
+      } catch (e) {
+        console.error("手动同步失败:", e);
+        showNotification(
+          t("settings.storage.syncFailedToast").replace("{error}", String(e))
+        );
+      } finally {
+        syncNowBtn.disabled = false;
+        await renderSyncStatus();
+      }
+    });
   }
 }
 
@@ -841,6 +1036,8 @@ export function bindSettingsListeners() {
     });
   }
 
+  bindSyncListeners();
+
   // 监听粘贴设置变化
   const usePandocForMarkdown = document.getElementById("use-pandoc-for-markdown");
   if (usePandocForMarkdown) {
@@ -954,6 +1151,8 @@ export function bindSettingsListeners() {
       }
       // 自启动状态徽标与注册路径由脚本写入，需按新语言重写
       renderAutostartStatus();
+      // 多端同步状态徽标与提示文案由脚本写入，需按新语言重写
+      renderSyncStatus();
       // 字体下拉的「系统默认 / 已不存在」等文案由脚本生成，需同步刷新其文案
       refreshFontPickerTexts();
       // 更新区的版本/安装类型/结果文案由脚本写入，需按新语言重写

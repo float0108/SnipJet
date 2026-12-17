@@ -92,8 +92,12 @@ jobs:
           $zipPath = "$dist/${{ env.PRODUCT_NAME }}_${ver}_x64-portable.zip"
           if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
 
+          # 远端部署方式教程/提示词一并打进便携包，方便直接把主机当同步服务端部署
+          $promptName = "${{ env.PRODUCT_NAME }}_${ver}_remote-deploy-prompt.md"
+          Copy-Item "docs/remote-sync-deploy-prompt.md" "$dist/$promptName" -Force
+
           Compress-Archive `
-            -LiteralPath "$releaseDir/$exe" `
+            -LiteralPath "$releaseDir/$exe", "$dist/$promptName" `
             -DestinationPath $zipPath `
             -CompressionLevel Optimal
 
@@ -126,9 +130,12 @@ jobs:
           if (Test-Path staged) { Remove-Item -Recurse -Force staged }
           New-Item -ItemType Directory -Force -Path staged | Out-Null
 
+          $ver = "${{ github.ref_name }}" -replace '^v', ''
           Copy-Item dist/*.zip staged/ -Force
           Copy-Item "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe" staged/ -Force
           Copy-Item "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi" staged/ -Force
+          # 独立远端服务端部署教程/提示词，作为独立产物随 Release 发布
+          Copy-Item "docs/remote-sync-deploy-prompt.md" "staged/${{ env.PRODUCT_NAME }}_${ver}_remote-deploy-prompt.md" -Force
 
           Write-Host "--- staged ---"
           Get-ChildItem staged | Select-Object Name, Length | Format-Table -AutoSize
@@ -168,7 +175,7 @@ jobs:
           set -euo pipefail
           shopt -s globstar nullglob
 
-          FILES=(artifacts/**/*.exe artifacts/**/*.msi artifacts/**/*.zip)
+          FILES=(artifacts/**/*.exe artifacts/**/*.msi artifacts/**/*.zip artifacts/**/*.md)
           if [ ${#FILES[@]} -eq 0 ]; then
             echo "::error::未找到任何产物文件，无法生成校验和"
             exit 1
@@ -192,7 +199,8 @@ jobs:
 
           - `*-setup.exe`：安装版（NSIS），下载后静默安装并自动重启
           - `*.msi`：MSI 安装包（企业 / 批量部署）
-          - `*-portable.zip`：便携版，**无需安装**，解压后双击 `SnipJet.exe` 即可运行
+          - `*-portable.zip`：便携版，**无需安装**，解压后双击 `SnipJet.exe` 即可运行（包内附带远端部署提示词）
+          - `*-remote-deploy-prompt.md`：独立远端同步服务端部署教程 / 提示词，可直接复制给 AI 编码代理执行
           - `checksums.txt`：全部产物的 SHA-256 校验和，可自行核对下载完整性
 
           国内用户可前往 Gitee 镜像下载：https://gitee.com/float0108/SnipJet/releases
@@ -218,7 +226,7 @@ jobs:
           shopt -s globstar nullglob
 
           # 收集产物（artifact 解压后嵌套一层目录，用 ** 匹配）+ 校验和清单
-          FILES=(artifacts/**/*.exe artifacts/**/*.msi artifacts/**/*.zip checksums.txt)
+          FILES=(artifacts/**/*.exe artifacts/**/*.msi artifacts/**/*.zip artifacts/**/*.md checksums.txt)
           echo "待上传文件数: ${#FILES[@]}"
           printf '  %s\n' "${FILES[@]}"
           MISSING=0
@@ -299,7 +307,7 @@ jobs:
           # 3. 上传所有产物 + 校验和清单（artifact 可能嵌套一层目录，用 ** glob 匹配）
           # Gitee 没有一等的校验和字段，把 checksums.txt 当普通附件传上去即可
           shopt -s globstar nullglob
-          FILES=(artifacts/**/*.exe artifacts/**/*.msi artifacts/**/*.zip checksums.txt)
+          FILES=(artifacts/**/*.exe artifacts/**/*.msi artifacts/**/*.zip artifacts/**/*.md checksums.txt)
           for f in "${FILES[@]}"; do
             # glob 未命中时会原样返回字面量，这里跳过，避免把字面量当文件名上传
             [ -f "$f" ] || { echo "跳过不存在的文件: $f"; continue; }
