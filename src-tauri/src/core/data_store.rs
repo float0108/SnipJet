@@ -19,6 +19,8 @@ const TEXT_EXPAND_FILE: &str = "text_expand.yaml";
 const LEGACY_HISTORY_FILE: &str = "clipboard_history.json";
 // 窗口运行时状态（与用户可在设置页编辑的配置分开存放，避免相互覆盖）
 const WINDOW_STATE_FILE: &str = "window_state.json";
+// 多端同步的删除标记（tombstone）持久化文件
+const SYNC_TOMBSTONES_FILE: &str = "sync_tombstones.json";
 
 /// 文本扩展规则数据结构（用于文件存储）
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -28,6 +30,9 @@ pub struct TextExpandRuleData {
     pub group: String,
     pub description: String,
     pub date: String,
+    /// 该规则最后一次被本地新增/修改的时间（毫秒时间戳），用于与删除标记比较
+    #[serde(default)]
+    pub updated_at: i64,
 }
 
 /// 数据存储管理器
@@ -35,6 +40,8 @@ pub struct DataStore {
     app_data_dir: PathBuf,
     db: Database,
     last_saved_history: Arc<Mutex<Vec<ClipboardItem>>>,
+    /// 多端同步删除标记（内存缓存 + 落盘 sync_tombstones.json）
+    tombstones: Arc<Mutex<crate::sync::SyncTombstones>>,
 }
 
 impl DataStore {
@@ -59,11 +66,160 @@ impl DataStore {
         // 初始化数据库
         let db = Database::new(&app_data_dir.to_path_buf())?;
 
+        // 加载同步删除标记
+        let tombstones_path = app_data_dir.join(SYNC_TOMBSTONES_FILE);
+        let tombstones = if tombstones_path.exists() {
+            match fs::read_to_string(&tombstones_path) {
+                Ok(content) => serde_json::from_str::<crate::sync::SyncTombstones>(&content)
+                    .unwrap_or_else(|e| {
+                        warn!("Failed to parse sync tombstones: {}", e);
+                        Default::default()
+                    }),
+                Err(e) => {
+                    warn!("Failed to read sync tombstones: {}", e);
+                    Default::default()
+                }
+            }
+        } else {
+            Default::default()
+        };
+
         Ok(Self {
             app_data_dir: app_data_dir.to_path_buf(),
             db,
             last_saved_history: Arc::new(Mutex::new(Vec::new())),
+            tombstones: Arc::new(Mutex::new(tombstones)),
         })
+    }
+
+    /// 获取同步删除标记文件路径
+    fn get_sync_tombstones_path(&self) -> PathBuf {
+        self.app_data_dir.join(SYNC_TOMBSTONES_FILE)
+    }
+
+    /// 读取当前同步删除标记（克隆快照）
+    pub fn load_sync_tombstones(&self) -> crate::sync::SyncTombstones {
+        lock_or_recover(&self.tombstones).clone()
+    }
+
+    /// 整体保存同步删除标记（合并后归一化结果落盘）
+    pub fn save_sync_tombstones(
+        &self,
+        tombstones: &crate::sync::SyncTombstones,
+    ) -> Result<(), String> {
+        let mut guard = lock_or_recover(&self.tombstones);
+        *guard = tombstones.clone();
+        self.persist_tombstones_locked(&guard)
+    }
+
+    fn persist_tombstones_locked(
+        &self,
+        tombstones: &crate::sync::SyncTombstones,
+    ) -> Result<(), String> {
+        let path = self.get_sync_tombstones_path();
+        let json = serde_json::to_string_pretty(tombstones)
+            .map_err(|e| format!("Failed to serialize sync tombstones: {}", e))?;
+        fs::write(&path, json).map_err(|e| format!("Failed to write sync tombstones: {}", e))
+    }
+
+    fn update_tombstones<F: FnOnce(&mut crate::sync::SyncTombstones)>(
+        &self,
+        f: F,
+    ) -> Result<(), String> {
+        let mut guard = lock_or_recover(&self.tombstones);
+        f(&mut guard);
+        self.persist_tombstones_locked(&guard)
+    }
+
+    /// 记录被手动删除的历史条目标记（删除时间 = 当前毫秒时间戳）
+    pub fn record_history_deleted(&self, ids: &[String]) -> Result<(), String> {
+        let now = crate::sync::now_ms() as i64;
+        self.update_tombstones(|t| {
+            for id in ids {
+                if id.is_empty() {
+                    continue;
+                }
+                t.history
+                    .entry(id.clone())
+                    .and_modify(|v| {
+                        if now > *v {
+                            *v = now;
+                        }
+                    })
+                    .or_insert(now);
+            }
+        })
+    }
+
+    /// 记录取消收藏/删除收藏的标记
+    pub fn record_favorite_deleted(&self, id: &str) -> Result<(), String> {
+        let now = crate::sync::now_ms() as i64;
+        let id = id.to_string();
+        self.update_tombstones(move |t| {
+            t.favorites.insert(id, now);
+        })
+    }
+
+    /// 重新收藏时清除该条目的取消收藏标记
+    pub fn clear_favorite_tombstone(&self, id: &str) -> Result<(), String> {
+        let id = id.to_string();
+        self.update_tombstones(move |t| {
+            t.favorites.remove(&id);
+        })
+    }
+
+    /// 记录被删除的文本扩展规则触发词标记
+    pub fn record_text_expand_deleted(&self, keys: &[String]) -> Result<(), String> {
+        let now = crate::sync::now_ms() as i64;
+        self.update_tombstones(|t| {
+            for key in keys {
+                if key.is_empty() {
+                    continue;
+                }
+                t.text_expand
+                    .entry(key.clone())
+                    .and_modify(|v| {
+                        if now > *v {
+                            *v = now;
+                        }
+                    })
+                    .or_insert(now);
+            }
+        })
+    }
+
+    /// 新增/修改文本扩展规则时清除对应触发词的删除标记
+    pub fn clear_text_expand_tombstone(&self, key: &str) -> Result<(), String> {
+        let key = key.to_string();
+        self.update_tombstones(move |t| {
+            t.text_expand.remove(&key);
+        })
+    }
+
+    /// 读取当前有效收藏的收藏时间（毫秒时间戳）
+    pub fn load_favorite_times(&self) -> Result<std::collections::HashMap<String, i64>, String> {
+        Ok(self
+            .db
+            .load_favorite_times()?
+            .into_iter()
+            .map(|(id, secs)| (id, secs.saturating_mul(1000)))
+            .collect())
+    }
+
+    /// 按指定收藏时间写入收藏表（多端同步合并新增收藏时保留原收藏时间）
+    pub fn add_to_favorites_at(
+        &self,
+        item: &ClipboardItem,
+        favorited_at_ms: i64,
+    ) -> Result<(), String> {
+        self.db
+            .add_to_favorites_at(item, (favorited_at_ms / 1000).max(1))
+    }
+
+    /// 把已有收藏的收藏时间向前推进（取较大值）
+    pub fn set_favorite_time(&self, id: &str, favorited_at_ms: i64) -> Result<(), String> {
+        self.db
+            .set_favorite_time(id, (favorited_at_ms / 1000).max(1))
     }
 
     /// 获取设置文件路径
@@ -542,6 +698,7 @@ impl DataStore {
                             group: item.get("group")?.as_str().unwrap_or("default").to_string(),
                             description: item.get("description")?.as_str().unwrap_or("").to_string(),
                             date: item.get("date")?.as_str().unwrap_or("").to_string(),
+                            updated_at: item.get("updated_at").and_then(|v| v.as_i64()).unwrap_or(0),
                         })
                     })
                     .collect::<Vec<_>>()
@@ -629,6 +786,7 @@ impl DataStore {
                 group: "default".to_string(),
                 description: "示例扩展规则".to_string(),
                 date: chrono::Local::now().format("%Y-%m-%d").to_string(),
+                updated_at: 0,
             },
             TextExpandRuleData {
                 key: ":hello".to_string(),
@@ -636,6 +794,7 @@ impl DataStore {
                 group: "greeting".to_string(),
                 description: "问候语".to_string(),
                 date: chrono::Local::now().format("%Y-%m-%d").to_string(),
+                updated_at: 0,
             },
         ]
     }

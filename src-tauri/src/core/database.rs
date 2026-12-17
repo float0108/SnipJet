@@ -514,16 +514,21 @@ impl Database {
 
     /// 添加项目到收藏表（从历史表复制）
     pub fn add_to_favorites(&self, item: &ClipboardItem) -> Result<(), String> {
+        let favorited_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.add_to_favorites_at(item, favorited_at)
+    }
+
+    /// 按指定收藏时间（秒）添加项目到收藏表
+    pub fn add_to_favorites_at(&self, item: &ClipboardItem, favorited_at: i64) -> Result<(), String> {
         let mut conn = self.conn.lock().map_err(|e| format!("Failed to lock connection: {}", e))?;
 
         let tx = conn.transaction()
             .map_err(|e| format!("Failed to begin transaction: {}", e))?;
 
         let format_str = format_to_string(&item.format);
-        let favorited_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
 
         // 插入到收藏表
         tx.execute(
@@ -551,6 +556,39 @@ impl Database {
         tx.commit().map_err(|e| format!("Failed to commit transaction: {}", e))?;
 
         info!("Added item {} to favorites", item.id);
+        Ok(())
+    }
+
+    /// 读取当前有效收藏的收藏时间（秒）
+    pub fn load_favorite_times(&self) -> Result<std::collections::HashMap<String, i64>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("Failed to lock connection: {}", e))?;
+        let mut stmt = conn
+            .prepare("SELECT id, favorited_at FROM favorites WHERE favorited_at > 0")
+            .map_err(|e| format!("Failed to prepare favorite times query: {}", e))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|e| format!("Failed to query favorite times: {}", e))?;
+        let mut result = std::collections::HashMap::new();
+        for row in rows {
+            let (id, favorited_at) =
+                row.map_err(|e| format!("Failed to collect favorite times: {}", e))?;
+            result.insert(id, favorited_at);
+        }
+        Ok(result)
+    }
+
+    /// 仅向前推进有效收藏的收藏时间（秒）；已取消收藏的行（favorited_at = 0）不动
+    pub fn set_favorite_time(&self, id: &str, favorited_at: i64) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| format!("Failed to lock connection: {}", e))?;
+        conn.execute(
+            "UPDATE favorites
+             SET favorited_at = CASE WHEN favorited_at < ?2 THEN ?2 ELSE favorited_at END
+             WHERE id = ?1 AND favorited_at > 0",
+            params![id, favorited_at],
+        )
+        .map_err(|e| format!("Failed to update favorite time: {}", e))?;
         Ok(())
     }
 

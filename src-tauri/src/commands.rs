@@ -229,6 +229,15 @@ pub fn update_search_scan_limit_kb(
 
 #[tauri::command]
 pub fn clear_history(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    // 0. 记录本次手动清空涉及的历史条目删除标记，保证多端同步能传播删除
+    let deleted_ids: Vec<String> = lock_or_recover(&state.history)
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
+    if let Err(e) = state.datastore.record_history_deleted(&deleted_ids) {
+        warn!("Failed to record history deletion tombstones: {}", e);
+    }
+
     // 1. 同步清理数据库（清理对应的图片文件）
     state.datastore.clear_history()
         .map_err(|e| format!("Failed to clear database history: {}", e))?;
@@ -251,6 +260,10 @@ pub fn delete_clipboard_item(
 
     // 从历史表删除（不影响收藏表）
     datastore.delete_item(&id)?;
+    // 记录删除标记，下次同步时把删除传播到其他端
+    if let Err(e) = datastore.record_history_deleted(std::slice::from_ref(&id)) {
+        warn!("Failed to record history deletion tombstone: {}", e);
+    }
 
     // 从内存中的历史记录移除
     let history_to_save: Vec<ClipboardItem>;
@@ -284,6 +297,10 @@ pub fn delete_favorite_item(
     // 从收藏表取消收藏（不影响历史表）
     // 只标记不物理删除：内容留在收藏表里，误点一次还能原样恢复
     datastore.delete_favorite_item(&id)?;
+    // 记录取消收藏标记，下次同步时把删除/取消收藏传播到其他端
+    if let Err(e) = datastore.record_favorite_deleted(&id) {
+        warn!("Failed to record favorite deletion tombstone: {}", e);
+    }
 
     // 从内存中的收藏列表移除
     {
@@ -328,6 +345,14 @@ pub fn toggle_favorite(
 
     // 使用 datastore 切换收藏状态（在两个表之间复制/删除）
     let new_state = datastore.toggle_favorite(&id)?;
+    // 取消收藏记录删除标记；重新收藏清除标记（新的收藏时间会覆盖旧删除标记）
+    if new_state {
+        if let Err(e) = datastore.clear_favorite_tombstone(&id) {
+            warn!("Failed to clear favorite tombstone: {}", e);
+        }
+    } else if let Err(e) = datastore.record_favorite_deleted(&id) {
+        warn!("Failed to record favorite deletion tombstone: {}", e);
+    }
 
     // 更新内存中的历史记录状态
     {
@@ -1816,16 +1841,49 @@ pub async fn load_text_expand_rules(
 #[tauri::command]
 pub async fn save_text_expand_rules(
     state: State<'_, Arc<AppState>>,
-    rules: Vec<crate::core::data_store::TextExpandRuleData>,
+    mut rules: Vec<crate::core::data_store::TextExpandRuleData>,
 ) -> Result<(), String> {
     let datastore = state.datastore.clone();
-    let rules_clone = rules.clone();
+    let rules_count = rules.len();
     tokio::task::spawn_blocking(move || {
+        // 与旧规则对比：删除的 key 记录删除标记，新增/修改的 key 刷新 updated_at 并清除旧标记
+        let old_rules = datastore.load_text_expand_rules().unwrap_or_default();
+        let now = crate::sync::now_ms() as i64;
+        let new_keys: std::collections::HashSet<String> =
+            rules.iter().map(|r| r.key.clone()).collect();
+
+        let deleted_keys: Vec<String> = old_rules
+            .iter()
+            .filter(|old| !new_keys.contains(&old.key))
+            .map(|old| old.key.clone())
+            .collect();
+        if !deleted_keys.is_empty() {
+            datastore.record_text_expand_deleted(&deleted_keys)?;
+        }
+
+        for rule in rules.iter_mut() {
+            let old = old_rules.iter().find(|r| r.key == rule.key);
+            match old {
+                Some(old)
+                    if old.content == rule.content
+                        && old.group == rule.group
+                        && old.description == rule.description
+                        && old.date == rule.date =>
+                {
+                    rule.updated_at = old.updated_at;
+                }
+                _ => {
+                    rule.updated_at = now;
+                    datastore.clear_text_expand_tombstone(&rule.key)?;
+                }
+            }
+        }
+
         datastore.save_text_expand_rules(&rules)
     })
     .await
     .map_err(|e| format!("Task join error: {}", e))??;
-    info!("Text expand rules saved ({} rules)", rules_clone.len());
+    info!("Text expand rules saved ({} rules)", rules_count);
     Ok(())
 }
 

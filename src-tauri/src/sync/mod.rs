@@ -111,7 +111,40 @@ impl SyncSettings {
     }
 }
 
-/// 同步载荷：三类数据均携带完整内容
+/// 删除标记（tombstone）：记录某条数据在什么时间被手动删除，用于让删除在设备间传播。
+/// 所有时间均为毫秒时间戳。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SyncTombstones {
+    #[serde(default)]
+    pub history: HashMap<String, i64>,
+    #[serde(default)]
+    pub favorites: HashMap<String, i64>,
+    #[serde(default)]
+    pub text_expand: HashMap<String, i64>,
+}
+
+impl SyncTombstones {
+    /// 取并集：同一 key 取较大的删除时间
+    pub fn merge(&mut self, other: &SyncTombstones) {
+        merge_ts_map(&mut self.history, &other.history);
+        merge_ts_map(&mut self.favorites, &other.favorites);
+        merge_ts_map(&mut self.text_expand, &other.text_expand);
+    }
+}
+
+fn merge_ts_map(dst: &mut HashMap<String, i64>, src: &HashMap<String, i64>) {
+    for (key, ts) in src {
+        dst.entry(key.clone())
+            .and_modify(|existing| {
+                if *ts > *existing {
+                    *existing = *ts;
+                }
+            })
+            .or_insert(*ts);
+    }
+}
+
+/// 同步载荷：三类数据均携带完整内容，并附带删除标记与收藏时间
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SyncPayload {
     #[serde(default)]
@@ -120,6 +153,12 @@ pub struct SyncPayload {
     pub favorites: Vec<ClipboardItem>,
     #[serde(default)]
     pub text_expand: Vec<TextExpandRuleData>,
+    /// 各类数据的手动删除标记
+    #[serde(default)]
+    pub deleted: SyncTombstones,
+    /// 当前收藏项的收藏时间（毫秒时间戳），用于与取消收藏的删除标记比较
+    #[serde(default)]
+    pub favorite_times: HashMap<String, i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -230,7 +269,7 @@ pub fn merge_items(
 }
 
 /// 合并文本扩展规则：以 key（触发词）为唯一标识，同 key 内容冲突时取
-/// (date, content, group, description) 字典序更大的一方，保证两端结果一致。
+/// (updated_at, date, content, group, description) 字典序更大的一方，保证两端结果一致。
 pub fn merge_text_expand_rules(
     local: Vec<TextExpandRuleData>,
     incoming: Vec<TextExpandRuleData>,
@@ -242,15 +281,18 @@ pub fn merge_text_expand_rules(
                 let same = existing.content == rule.content
                     && existing.group == rule.group
                     && existing.description == rule.description
-                    && existing.date == rule.date;
+                    && existing.date == rule.date
+                    && existing.updated_at == rule.updated_at;
                 if !same {
                     let existing_key = (
+                        existing.updated_at,
                         existing.date.as_str(),
                         existing.content.as_str(),
                         existing.group.as_str(),
                         existing.description.as_str(),
                     );
                     let incoming_key = (
+                        rule.updated_at,
                         rule.date.as_str(),
                         rule.content.as_str(),
                         rule.group.as_str(),
@@ -265,6 +307,80 @@ pub fn merge_text_expand_rules(
         }
     }
     result
+}
+
+/// 应用历史删除标记：删除时间 >= 条目时间戳的条目视为已删除（过滤掉）；
+/// 条目时间戳更新（删除后又重新复制）则保留并清除该删除标记。
+/// 最后按时间倒序并截断到 `max_items`。
+fn finalize_history(
+    mut merged: Vec<ClipboardItem>,
+    tombstones: &mut SyncTombstones,
+    max_items: Option<usize>,
+) -> Vec<ClipboardItem> {
+    merged.retain(|item| match tombstones.history.get(&item.id).copied() {
+        Some(deleted_at) if item.timestamp <= deleted_at => false,
+        Some(_) => {
+            // 删除之后又产生了更新的一次复制，删除标记失效
+            tombstones.history.remove(&item.id);
+            true
+        }
+        None => true,
+    });
+    merged.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    if let Some(max) = max_items {
+        if max > 0 && merged.len() > max {
+            merged.truncate(max);
+        }
+    }
+    merged
+}
+
+/// 应用收藏删除标记：收藏时间 <= 删除时间视为已取消收藏（过滤掉）；
+/// 删除之后重新收藏（收藏时间更新）则保留并清除该删除标记。
+fn finalize_favorites(
+    merged: Vec<ClipboardItem>,
+    tombstones: &mut SyncTombstones,
+    favorite_times: &mut HashMap<String, i64>,
+) -> Vec<ClipboardItem> {
+    let mut result = Vec::new();
+    for item in merged {
+        let fav_time = favorite_times
+            .get(&item.id)
+            .copied()
+            .unwrap_or(item.timestamp);
+        match tombstones.favorites.get(&item.id).copied() {
+            Some(deleted_at) if fav_time <= deleted_at => {
+                favorite_times.remove(&item.id);
+            }
+            Some(_) => {
+                tombstones.favorites.remove(&item.id);
+                favorite_times.insert(item.id.clone(), fav_time);
+                result.push(item);
+            }
+            None => {
+                favorite_times.insert(item.id.clone(), fav_time);
+                result.push(item);
+            }
+        }
+    }
+    result
+}
+
+/// 应用文本扩展删除标记：规则更新时间 <= 删除时间则视为已删除；
+/// 删除之后重新新增/修改过（updated_at 更新）则保留并清除删除标记。
+fn finalize_rules(
+    mut merged: Vec<TextExpandRuleData>,
+    tombstones: &mut SyncTombstones,
+) -> Vec<TextExpandRuleData> {
+    merged.retain(|rule| match tombstones.text_expand.get(&rule.key).copied() {
+        Some(deleted_at) if rule.updated_at <= deleted_at => false,
+        Some(_) => {
+            tombstones.text_expand.remove(&rule.key);
+            true
+        }
+        None => true,
+    });
+    merged
 }
 
 fn history_differs(a: &[ClipboardItem], b: &[ClipboardItem]) -> bool {
@@ -301,6 +417,7 @@ fn rules_equal(a: &[TextExpandRuleData], b: &[TextExpandRuleData]) -> bool {
             && x.group == y.group
             && x.description == y.description
             && x.date == y.date
+            && x.updated_at == y.updated_at
     })
 }
 
@@ -320,12 +437,37 @@ pub fn apply_and_build_merged(
 ) -> Result<SyncPayload, String> {
     let _apply_guard = lock_or_recover(&APPLY_LOCK);
 
-    // 1. 剪贴板历史
     let local_history = lock_or_recover(&state.history).clone();
     let local_favorites = lock_or_recover(&state.favorites).clone();
+    let local_tombstones = state.datastore.load_sync_tombstones();
+    let local_favorite_times = state.datastore.load_favorite_times().unwrap_or_default();
 
-    let mut merged_history = merge_items(local_history.clone(), incoming.history, max_items);
-    let mut merged_favorites = merge_items(local_favorites.clone(), incoming.favorites, None);
+    // 删除标记取并集（同一 key 取较新的删除时间）
+    let mut tombstones = local_tombstones.clone();
+    tombstones.merge(&incoming.deleted);
+
+    // 1. 剪贴板历史：先按 id 合并，再应用删除标记与远端条数上限
+    let merged_history_raw = merge_items(local_history.clone(), incoming.history, None);
+    let mut merged_history = finalize_history(merged_history_raw, &mut tombstones, max_items);
+
+    // 2. 收藏：合并收藏时间，再按 id 合并并应用删除标记
+    let mut favorite_times = local_favorite_times.clone();
+    for (id, ts) in incoming.favorite_times {
+        favorite_times
+            .entry(id)
+            .and_modify(|existing| {
+                if ts > *existing {
+                    *existing = ts;
+                }
+            })
+            .or_insert(ts);
+    }
+    for item in local_favorites.iter().chain(incoming.favorites.iter()) {
+        favorite_times.entry(item.id.clone()).or_insert(item.timestamp);
+    }
+    let merged_favorites_raw = merge_items(local_favorites.clone(), incoming.favorites, None);
+    let mut merged_favorites =
+        finalize_favorites(merged_favorites_raw, &mut tombstones, &mut favorite_times);
 
     // 收藏状态以收藏表为准，统一规范化
     let favorite_ids: HashSet<String> = merged_favorites.iter().map(|f| f.id.clone()).collect();
@@ -343,13 +485,27 @@ pub fn apply_and_build_merged(
         *history_lock = merged_history.clone();
     }
 
-    // 2. 收藏：只把本地收藏表里没有的条目补写进去
     let local_favorite_ids: HashSet<String> =
         local_favorites.iter().map(|f| f.id.clone()).collect();
     for fav in merged_favorites.iter() {
+        let ft = favorite_times
+            .get(&fav.id)
+            .copied()
+            .unwrap_or(fav.timestamp);
         if !local_favorite_ids.contains(&fav.id) {
-            if let Err(e) = state.datastore.add_to_favorites(fav) {
+            // 远端合并新增的收藏：保留其收藏时间写入收藏表
+            if let Err(e) = state.datastore.add_to_favorites_at(fav, ft) {
                 warn!("同步新增收藏写入失败 ({}): {}", fav.id, e);
+            }
+        } else if let Err(e) = state.datastore.set_favorite_time(&fav.id, ft) {
+            warn!("同步更新收藏时间失败 ({}): {}", fav.id, e);
+        }
+    }
+    // 本地收藏但已被远端删除标记移除的：同步取消收藏
+    for fav in local_favorites.iter() {
+        if !favorite_ids.contains(&fav.id) {
+            if let Err(e) = state.datastore.delete_favorite_item(&fav.id) {
+                warn!("同步移除收藏失败 ({}): {}", fav.id, e);
             }
         }
     }
@@ -359,16 +515,24 @@ pub fn apply_and_build_merged(
         *favorites_lock = merged_favorites.clone();
     }
 
-    // 3. 文本扩展规则
+    // 3. 文本扩展规则：合并后应用删除标记
     let local_rules = state.datastore.load_text_expand_rules().unwrap_or_default();
-    let merged_rules = merge_text_expand_rules(local_rules.clone(), incoming.text_expand);
+    let merged_rules_raw = merge_text_expand_rules(local_rules.clone(), incoming.text_expand);
+    let merged_rules = finalize_rules(merged_rules_raw, &mut tombstones);
     let rules_changed = !rules_equal(&local_rules, &merged_rules);
     if rules_changed {
         state.datastore.save_text_expand_rules(&merged_rules)?;
         reload_text_expander(&state.app_handle);
     }
 
-    // 4. 通知前端刷新
+    // 4. 删除标记归一化后落盘（已失效的标记在 finalize 中被移除）
+    if tombstones != local_tombstones {
+        if let Err(e) = state.datastore.save_sync_tombstones(&tombstones) {
+            warn!("同步删除标记落盘失败: {}", e);
+        }
+    }
+
+    // 5. 通知前端刷新
     if history_changed || favorites_changed || rules_changed {
         if history_changed || favorites_changed {
             let list_items: Vec<ClipboardItem> = merged_history
@@ -388,10 +552,18 @@ pub fn apply_and_build_merged(
             .emit("sync-updated", serde_json::json!({"source": "sync"}));
     }
 
+    // 只保留仍有效的收藏时间
+    let favorite_times_out: HashMap<String, i64> = favorite_times
+        .into_iter()
+        .filter(|(id, _)| favorite_ids.contains(id))
+        .collect();
+
     Ok(SyncPayload {
         history: merged_history,
         favorites: merged_favorites,
         text_expand: merged_rules,
+        deleted: tombstones,
+        favorite_times: favorite_times_out,
     })
 }
 
@@ -407,10 +579,14 @@ fn build_local_payload(state: &AppState) -> SyncPayload {
         .cloned()
         .collect();
     let text_expand = state.datastore.load_text_expand_rules().unwrap_or_default();
+    let deleted = state.datastore.load_sync_tombstones();
+    let favorite_times = state.datastore.load_favorite_times().unwrap_or_default();
     SyncPayload {
         history,
         favorites,
         text_expand,
+        deleted,
+        favorite_times,
     }
 }
 
@@ -957,6 +1133,7 @@ mod tests {
             group: "g".into(),
             description: "".into(),
             date: "2026-01-01".into(),
+            updated_at: 0,
         };
         let b = TextExpandRuleData {
             content: "B".into(),
@@ -966,5 +1143,65 @@ mod tests {
         let merged_ab = merge_text_expand_rules(vec![a.clone()], vec![b.clone()]);
         let merged_ba = merge_text_expand_rules(vec![b.clone()], vec![a.clone()]);
         assert_eq!(merged_ab[0].content, merged_ba[0].content);
+    }
+
+    #[test]
+    fn history_tombstone_deletes_older_item_and_keeps_recopied() {
+        let merged = vec![item("old", "Old", 1_000), item("fresh", "Fresh", 9_000)];
+        let mut tombstones = SyncTombstones::default();
+        tombstones.history.insert("old".into(), 5_000);
+        tombstones.history.insert("fresh".into(), 5_000);
+        tombstones.history.insert("gone".into(), 5_000);
+        let result = finalize_history(merged, &mut tombstones, None);
+        let ids: Vec<&str> = result.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["fresh"]);
+        // 删除后又重新复制：保留并清除标记；没有对应条目的标记保留
+        assert!(!tombstones.history.contains_key("fresh"));
+        assert!(tombstones.history.contains_key("old"));
+        assert!(tombstones.history.contains_key("gone"));
+    }
+
+    #[test]
+    fn favorite_tombstone_respects_favorite_time() {
+        let merged = vec![item("a", "A", 1_000), item("b", "B", 1_000)];
+        let mut tombstones = SyncTombstones::default();
+        tombstones.favorites.insert("a".into(), 5_000);
+        tombstones.favorites.insert("b".into(), 5_000);
+        let mut times = HashMap::new();
+        times.insert("a".to_string(), 4_000); // 删除前收藏 -> 应删除
+        times.insert("b".to_string(), 6_000); // 删除后重新收藏 -> 应保留
+        let result = finalize_favorites(merged, &mut tombstones, &mut times);
+        let ids: Vec<&str> = result.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["b"]);
+        assert!(tombstones.favorites.contains_key("a"));
+        assert!(!tombstones.favorites.contains_key("b"));
+    }
+
+    #[test]
+    fn text_expand_tombstone_deletes_and_allows_readd() {
+        let old_rule = TextExpandRuleData {
+            key: ":old".into(),
+            content: "v".into(),
+            group: "g".into(),
+            description: "".into(),
+            date: "2026-01-01".into(),
+            updated_at: 0,
+        };
+        let new_rule = TextExpandRuleData {
+            key: ":new".into(),
+            content: "v".into(),
+            group: "g".into(),
+            description: "".into(),
+            date: "2026-01-01".into(),
+            updated_at: 6_000,
+        };
+        let mut tombstones = SyncTombstones::default();
+        tombstones.text_expand.insert(":old".into(), 5_000);
+        tombstones.text_expand.insert(":new".into(), 5_000);
+        let result = finalize_rules(vec![old_rule, new_rule], &mut tombstones);
+        let keys: Vec<&str> = result.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(keys, vec![":new"]);
+        assert!(tombstones.text_expand.contains_key(":old"));
+        assert!(!tombstones.text_expand.contains_key(":new"));
     }
 }

@@ -19,21 +19,32 @@ SnipJet 的多端同步采用「客户端推送 → 远端合并 → 拉回本�
 {
   "history": [ClipboardItem],
   "favorites": [ClipboardItem],
-  "text_expand": [TextExpandRule]
+  "text_expand": [TextExpandRule],
+  "deleted": {
+    "history": { "<id>": 1760000000000 },
+    "favorites": { "<id>": 1760000000000 },
+    "text_expand": { "<key>": 1760000000000 }
+  },
+  "favorite_times": { "<id>": 1760000000000 }
 }
 ```
 
 - `ClipboardItem` 字段：`id`、`format`（`text` / `html` / `markdown` / `rtf` / `custom:<name>`）、`content`、`preview`、`timestamp`（毫秒）、`word_count`、`metadata`（字符串字典）、`is_favorite`。
-- `TextExpandRule` 字段：`key`（触发词）、`content`、`group`、`description`、`date`。
+- `TextExpandRule` 字段：`key`（触发词）、`content`、`group`、`description`、`date`、`updated_at`（最后新增/修改时间，毫秒）。
+- `deleted`：手动删除标记（tombstone），记录被手动删除的条目/收藏/规则的删除时间（毫秒）。
+- `favorite_times`：当前有效收藏的收藏时间（毫秒），用于与取消收藏的删除标记比较。
 - `image` 与 `files` 类型依赖本机路径，不参与同步。
 
 ### 合并规则（远端必须实现）
 
-1. 剪贴板历史按 `id` 归并；同 `id` 且内容相同、时间戳差 **小于 5000 毫秒** 视为同一次复制，忽略后到者；时间差达到或超过 5 秒时取时间戳较新的一条。
-2. 合并后按 `timestamp` 倒序排序。
-3. 历史保留上限由 `remote_max_items` 控制（截断到最新 N 条）；收藏与文本扩展不截断。
-4. 收藏按 `id` 合并取并集；文本扩展按 `key` 合并，同 `key` 内容冲突时按 `(date, content, group, description)` 字典序取较大者，保证多端收敛一致。
-5. `/api/sync` 必须先把客户端提交的数据与远端已有数据合并、持久化，再返回**合并后的完整载荷**。
+1. 删除标记取并集：`deleted` 中三类数据同一 key 取较大的删除时间。
+2. 剪贴板历史按 `id` 归并；同 `id` 且内容相同、时间戳差 **小于 5000 毫秒** 视为同一次复制，忽略后到者；时间差达到或超过 5 秒时取时间戳较新的一条。
+3. 历史删除：若 `deleted.history[id] >= item.timestamp` 则删除该条；若 `item.timestamp` 更新（删除后又重新复制）则保留并清除该删除标记。
+4. 收藏按 `id` 取并集（`favorite_times` 同一 id 取较大值）。收藏时间 `favorite_times[id]`（缺失时取 `item.timestamp`）`<= deleted.favorites[id]` 则视为已取消收藏并丢弃；否则保留并清除该删除标记。
+5. 文本扩展按 `key` 合并，同 `key` 内容冲突时按 `(updated_at, date, content, group, description)` 字典序取较大者。若 `deleted.text_expand[key] >= rule.updated_at` 则删除该规则；若规则 `updated_at` 更新（删除后重新添加/修改）则保留并清除该删除标记。
+6. 历史合并后按 `timestamp` 倒序排序；历史保留上限由 `remote_max_items` 控制（截断到最新 N 条），收藏与文本扩展不截断。
+7. 失效的删除标记（被更新的有效数据覆盖）应从结果中移除；`favorite_times` 只保留仍有效的收藏。
+8. `/api/sync` 必须先把客户端提交的数据与远端已有数据合并、把删除标记持久化，再返回**合并后的完整载荷**。
 
 ## 二、部署方式
 
@@ -58,15 +69,19 @@ SnipJet 的多端同步采用「客户端推送 → 远端合并 → 拉回本�
   GET  /          返回一个简单的 HTML 面板，展示 history / favorites / text_expand 的值信息；
   GET  /api/data  返回 JSON：{ history, favorites, text_expand, info, server_time }；
   POST /api/sync  接收客户端上传的合并载荷并返回合并后的完整载荷。
-- 载荷结构：{ "history": ClipboardItem[], "favorites": ClipboardItem[], "text_expand": Rule[] }。
+- 载荷结构：{ "history": ClipboardItem[], "favorites": ClipboardItem[], "text_expand": Rule[], "deleted": Tombstones, "favorite_times": {id: 毫秒} }。
   ClipboardItem: { id, format, content, preview, timestamp(毫秒), word_count, metadata(对象), is_favorite }
-  Rule: { key, content, group, description, date }
+  Rule: { key, content, group, description, date, updated_at(毫秒) }
+  Tombstones: { history: {id: 毫秒}, favorites: {id: 毫秒}, text_expand: {key: 毫秒} }
 - 合并规则：
-  1) history 按 id 归并；同 id 且内容相同、时间戳差 < 5000ms 时忽略后到者；否则取时间戳较新者；
-  2) history 合并后按 timestamp 倒序并截断到 REMOTE_MAX_ITEMS（环境变量配置，默认 500）；
-  3) favorites 按 id 取并集；text_expand 按 key 合并，冲突时取 (date, content, group, description) 字典序较大者；
-  4) 合并结果必须持久化（推荐 SQLite 或单个 JSON 文件），并在 POST /api/sync 的响应中返回合并后的完整载荷；
-  5) 忽略 format 为 image / files 的条目。
+  1) deleted 删除标记按类型取并集（同 key 取较大删除时间）；
+  2) history 按 id 归并；同 id 且内容相同、时间戳差 < 5000ms 时忽略后到者；否则取时间戳较新者；
+  3) 若 deleted.history[id] >= item.timestamp 则删除该历史条目；若 item.timestamp 更新则保留并清除该标记；
+  4) favorites 按 id 取并集，favorite_times 同 id 取较大值；收藏时间 <= deleted.favorites[id] 则视为已取消收藏并丢弃，否则保留并清除该标记；
+  5) text_expand 按 key 合并，冲突时取 (updated_at, date, content, group, description) 字典序较大者；deleted.text_expand[key] >= rule.updated_at 则删除该规则，否则保留并清除该标记；
+  6) history 合并后按 timestamp 倒序并截断到 REMOTE_MAX_ITEMS（环境变量配置，默认 500）；
+  7) 合并结果与删除标记都必须持久化（推荐 SQLite 或单个 JSON 文件），并在 POST /api/sync 的响应中返回合并后的完整载荷（失效删除标记需移除）；
+  8) 忽略 format 为 image / files 的条目。
 - 参考实现：仓库 src-tauri/src/sync/mod.rs（axum 服务端与合并逻辑），可直接复用其接口与规则。
 
 部署要求：
