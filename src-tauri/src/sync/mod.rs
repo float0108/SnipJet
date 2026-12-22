@@ -32,9 +32,11 @@ pub const DEDUP_WINDOW_MS: i64 = 5000;
 /// 同步配置（保存在 settings.json 的 `sync` 字段下）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncSettings {
-    /// 总开关：启用后既启动本机同步服务，也作为客户端按策略同步
+    /// 总开关：启用后作为客户端按策略与远端同步
     pub enabled: bool,
-    /// 本机同步服务监听端口（其他设备同步地址 & 浏览器面板端口）
+    /// 本机监听服务端开关：是否在本机启动内置同步服务（供其他设备连接 / 浏览器面板）
+    pub server_enabled: bool,
+    /// 本机同步服务监听端口（其他设备同步地址 & 浏览器面板端口）；0 表示不启动
     pub server_port: u16,
     /// 远端同步地址（IP 或主机名）
     pub remote_host: String,
@@ -56,6 +58,7 @@ impl Default for SyncSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            server_enabled: true,
             server_port: 3210,
             remote_host: "127.0.0.1".to_string(),
             remote_port: 3210,
@@ -90,6 +93,7 @@ impl SyncSettings {
         };
 
         let clamp_port = |p: u64| p.clamp(1, 65535) as u16;
+        let server_port = get_u64("server_port", d.server_port as u64).min(65_535) as u16;
         let mode = if get_str("mode", &d.mode) == "event" {
             "event".to_string()
         } else {
@@ -98,7 +102,8 @@ impl SyncSettings {
 
         Self {
             enabled: get_bool("enabled", d.enabled),
-            server_port: clamp_port(get_u64("server_port", d.server_port as u64)),
+            server_enabled: get_bool("server_enabled", d.server_enabled),
+            server_port,
             remote_host: get_str("remote_host", &d.remote_host).trim().to_string(),
             remote_port: clamp_port(get_u64("remote_port", d.remote_port as u64)),
             proxy: get_str("proxy", &d.proxy).trim().to_string(),
@@ -193,6 +198,8 @@ static SYNC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 /// 上次同步尝试完成的时间（毫秒时间戳），0 表示尚未同步
 static LAST_SYNC_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_SYNC_MESSAGE: LazyLock<Mutex<String>> = LazyLock::new(|| Mutex::new(String::new()));
+/// 本机内置同步服务最近一次启动失败原因（如端口被占用）；不影响客户端同步
+static SERVER_LAST_ERROR: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 static SYNC_WORKER_STARTED: AtomicBool = AtomicBool::new(false);
 /// 串行化“合并 + 落库 + 内存更新”，避免两个方向的同步互相覆盖
 static APPLY_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -591,9 +598,16 @@ fn build_local_payload(state: &AppState) -> SyncPayload {
 }
 
 fn build_http_client(settings: &SyncSettings) -> Result<reqwest::Client, String> {
+    build_http_client_with_timeout(settings, 30)
+}
+
+fn build_http_client_with_timeout(
+    settings: &SyncSettings,
+    timeout_secs: u64,
+) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .user_agent("SnipJet-Sync")
-        .timeout(Duration::from_secs(30));
+        .timeout(Duration::from_secs(timeout_secs));
     let proxy = settings.proxy.trim();
     if proxy.is_empty() {
         // 不走系统环境变量代理，避免局域网地址被代理劫持
@@ -1009,24 +1023,41 @@ pub fn apply_settings(settings: &serde_json::Value, state: &Arc<AppState>) {
     let new_settings = SyncSettings::from_value(settings);
     {
         let mut guard = lock_or_recover(&SYNC_SETTINGS);
-        if !new_settings.enabled && guard.enabled {
+        let was_enabled = guard.enabled;
+        let key_changed = guard.remote_host != new_settings.remote_host
+            || guard.remote_port != new_settings.remote_port
+            || guard.proxy != new_settings.proxy
+            || guard.mode != new_settings.mode
+            || guard.interval_secs != new_settings.interval_secs
+            || guard.event_threshold != new_settings.event_threshold;
+        if !new_settings.enabled {
             PENDING_COPY_EVENTS.store(0, Ordering::Relaxed);
+            LAST_SYNC_MS.store(0, Ordering::Relaxed);
+        } else if !was_enabled || key_changed {
+            // 启用或关键同步参数变更后立即进入下一轮同步，无需等旧计时器
             LAST_SYNC_MS.store(0, Ordering::Relaxed);
         }
         *guard = new_settings.clone();
     }
 
+    // 本机监听服务是否启用：总开关开启 + 独立服务端开关开启 + 端口非 0
+    let want_server = new_settings.enabled
+        && new_settings.server_enabled
+        && new_settings.server_port != 0;
+
     let mut handle_guard = lock_or_recover(&SYNC_SERVER_HANDLE);
-    if !new_settings.enabled {
+    if !want_server {
         if let Some(mut handle) = handle_guard.take() {
             handle.stop();
             info!("Sync server stopped");
         }
+        *lock_or_recover(&SERVER_LAST_ERROR) = None;
         return;
     }
 
     if let Some(handle) = handle_guard.as_ref() {
         if handle.port == new_settings.server_port {
+            *lock_or_recover(&SERVER_LAST_ERROR) = None;
             return;
         }
     }
@@ -1038,10 +1069,12 @@ pub fn apply_settings(settings: &serde_json::Value, state: &Arc<AppState>) {
         Ok(handle) => {
             info!("Sync server started on port {}", new_settings.server_port);
             *handle_guard = Some(handle);
+            *lock_or_recover(&SERVER_LAST_ERROR) = None;
         }
         Err(e) => {
-            error!("Failed to start sync server: {}", e);
-            *lock_or_recover(&LAST_SYNC_MESSAGE) = format!("同步服务启动失败：{}", e);
+            // 端口被占用等失败不阻塞客户端同步，仅记录为告警并在状态中展示
+            warn!("Failed to start sync server: {}", e);
+            *lock_or_recover(&SERVER_LAST_ERROR) = Some(e);
         }
     }
 }
@@ -1059,6 +1092,24 @@ pub fn init(state: &Arc<AppState>) {
     }
 }
 
+/// 获取本机非回环 IPv4 地址（用于展示局域网 / Tailscale 面板地址）
+fn local_ipv4_addresses() -> Vec<String> {
+    let mut ips = Vec::new();
+    if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        // UDP connect 不会发送数据包，仅用于让系统选出默认出网网卡地址
+        if socket.connect("8.8.8.8:80").is_ok() {
+            if let Ok(addr) = socket.local_addr() {
+                if let std::net::IpAddr::V4(v4) = addr.ip() {
+                    if !v4.is_loopback() {
+                        ips.push(v4.to_string());
+                    }
+                }
+            }
+        }
+    }
+    ips
+}
+
 /// 供设置页读取的同步状态
 pub fn status_json() -> serde_json::Value {
     let settings = current_settings();
@@ -1067,16 +1118,89 @@ pub fn status_json() -> serde_json::Value {
         guard.as_ref().map(|h| h.port)
     };
     let message = lock_or_recover(&LAST_SYNC_MESSAGE).clone();
+    let server_error = lock_or_recover(&SERVER_LAST_ERROR).clone();
+    let mut panel_urls: Vec<String> = Vec::new();
+    if let Some(port) = server_port {
+        for ip in local_ipv4_addresses() {
+            let url = format!("http://{}:{}/", ip, port);
+            if !panel_urls.contains(&url) {
+                panel_urls.push(url);
+            }
+        }
+        let localhost = format!("http://127.0.0.1:{}/", port);
+        if !panel_urls.contains(&localhost) {
+            panel_urls.push(localhost);
+        }
+    }
     serde_json::json!({
         "enabled": settings.enabled,
+        "server_enabled": settings.server_enabled && settings.server_port != 0,
+        "server_configured_port": settings.server_port,
         "server_running": server_port.is_some(),
         "server_port": server_port.unwrap_or(settings.server_port),
+        "server_error": server_error,
         "remote_host": settings.remote_host,
         "remote_port": settings.remote_port,
+        "panel_urls": panel_urls,
         "last_sync_ms": LAST_SYNC_MS.load(Ordering::Relaxed),
         "last_message": message,
         "syncing": SYNC_IN_PROGRESS.load(Ordering::Relaxed),
+        "version": env!("CARGO_PKG_VERSION"),
     })
+}
+
+/// 远端部署方式教程/提示词全文（供设置页一键复制）
+pub fn deploy_prompt() -> String {
+    REMOTE_DEPLOY_PROMPT.to_string()
+}
+
+/// 测试与远端同步服务端的连通性（GET /api/data），返回延迟、版本与数据条数
+pub async fn test_connection(
+    host: &str,
+    port: u16,
+    proxy: &str,
+) -> Result<serde_json::Value, String> {
+    let mut settings = current_settings();
+    settings.remote_host = host.trim().to_string();
+    settings.remote_port = port.clamp(1, 65535);
+    settings.proxy = proxy.trim().to_string();
+    let client = build_http_client_with_timeout(&settings, 6)?;
+    let base = remote_base_url(&settings);
+    let url = format!("{}/api/data", base);
+
+    let start = std::time::Instant::now();
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("无法连接 {}: {}", url, e))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("远程返回错误 {}", status));
+    }
+    let data: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("响应不是有效的同步数据: {}", e))?;
+    let latency_ms = start.elapsed().as_millis() as u64;
+    let info = data.get("info").cloned().unwrap_or(serde_json::Value::Null);
+    let count = |key: &str| {
+        data.get(key)
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0)
+    };
+    Ok(serde_json::json!({
+        "ok": true,
+        "url": url,
+        "panel_url": format!("{}/", base),
+        "latency_ms": latency_ms,
+        "version": info.get("version").and_then(|v| v.as_str()).unwrap_or(""),
+        "deploy_mode": info.get("deploy_mode").and_then(|v| v.as_str()).unwrap_or(""),
+        "history": count("history"),
+        "favorites": count("favorites"),
+        "text_expand": count("text_expand"),
+    }))
 }
 
 #[cfg(test)]

@@ -2242,6 +2242,22 @@ pub async fn sync_now(state: State<'_, Arc<AppState>>) -> Result<serde_json::Val
     }))
 }
 
+/// 测试与远端同步服务端的连通性
+#[tauri::command]
+pub async fn test_sync_connection(
+    host: String,
+    port: u16,
+    proxy: String,
+) -> Result<serde_json::Value, String> {
+    crate::sync::test_connection(&host, port, &proxy).await
+}
+
+/// 获取远端部署教程/提示词全文（设置页一键复制）
+#[tauri::command]
+pub fn get_sync_deploy_prompt() -> Result<String, String> {
+    Ok(crate::sync::deploy_prompt())
+}
+
 // --- Markdown to Docx via Pandoc ---
 
 /// 获取缓存目录路径（用户目录下的 .snipjet/cache）

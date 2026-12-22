@@ -41,6 +41,7 @@
   },
   "sync": {
     "enabled": false,
+    "server_enabled": true,
     "server_port": 3210,
     "remote_host": "127.0.0.1",
     "remote_port": 3210,

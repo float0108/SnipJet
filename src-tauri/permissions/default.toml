@@ -130,3 +130,14 @@ commands.allow = [
     "download_update",
     "install_update"
 ]
+
+[[permission]]
+identifier = "allow-sync-operations"
+description = "允许前端读取同步状态、立即同步、测试连接与复制远端部署提示词"
+
+commands.allow = [
+    "get_sync_status",
+    "sync_now",
+    "test_sync_connection",
+    "get_sync_deploy_prompt"
+]

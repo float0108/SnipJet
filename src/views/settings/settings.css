@@ -702,6 +702,26 @@ body {
   white-space: nowrap;
 }
 
+/* 多端同步：操作按钮组（测试连接 / 复制部署提示词 / 复制面板地址） */
+.sync-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-sm);
+  flex-wrap: wrap;
+}
+
+.sync-action-btn {
+  width: auto;
+  padding: 0 var(--space-md);
+  font-size: var(--font-size-xs);
+  white-space: nowrap;
+}
+
+.sync-security-hint {
+  color: var(--warning-text);
+}
+
 #sync-proxy,
 #sync-remote-host {
   width: 180px;

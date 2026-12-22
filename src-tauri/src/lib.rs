@@ -551,6 +551,8 @@ where
             commands::restart_mcp_service,
             commands::get_sync_status,
             commands::sync_now,
+            commands::test_sync_connection,
+            commands::get_sync_deploy_prompt,
             commands::copy_markdown_as_docx,
             commands::update_history_cleanup,
             commands::update_preview_max_chars,

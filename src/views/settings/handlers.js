@@ -93,6 +93,7 @@ function getDefaultSettings() {
     // 多端同步（剪贴板历史 / 收藏 / 文本扩展规则合并）
     sync: {
       enabled: false,
+      server_enabled: true,
       server_port: 3210,
       remote_host: "127.0.0.1",
       remote_port: 3210,
@@ -294,6 +295,8 @@ export async function saveSettings() {
 
     // 调用后端命令保存设置（会触发后端调试输出）
     await invoke("save_settings", { settings: settings });
+    // 后端会异步启停本机同步服务，稍后刷新同步状态
+    setTimeout(() => renderSyncStatus(), 600);
 
     // 同时保存到 localStorage 供前端快速访问
     localStorage.setItem('snipjet-settings', JSON.stringify(settings));
@@ -553,6 +556,7 @@ export function updateStorageSettings() {
   // 多端同步配置回显
   const sync = settings.sync || {};
   const syncEnabled = document.getElementById("sync-enabled");
+  const syncServerEnabled = document.getElementById("sync-server-enabled");
   const syncServerPort = document.getElementById("sync-server-port");
   const syncRemoteHost = document.getElementById("sync-remote-host");
   const syncRemotePort = document.getElementById("sync-remote-port");
@@ -563,6 +567,7 @@ export function updateStorageSettings() {
   const syncMaxItems = document.getElementById("sync-remote-max-items");
 
   if (syncEnabled) syncEnabled.checked = !!sync.enabled;
+  if (syncServerEnabled) syncServerEnabled.checked = sync.server_enabled !== false;
   if (syncServerPort) syncServerPort.value = sync.server_port ?? 3210;
   if (syncRemoteHost) syncRemoteHost.value = sync.remote_host ?? "127.0.0.1";
   if (syncRemotePort) syncRemotePort.value = sync.remote_port ?? 3210;
@@ -575,6 +580,9 @@ export function updateStorageSettings() {
   updateSyncVisibility();
   renderSyncStatus();
 }
+
+// 最近一次状态查询得到的本机面板地址（用于一键复制）
+let lastSyncPanelUrls = [];
 
 // 根据开关状态显示/隐藏清理阈值输入框
 function updateCleanupVisibility() {
@@ -591,10 +599,8 @@ function updateCleanupVisibility() {
   }
 }
 
-// 多端同步：按启用状态与同步模式显示/隐藏配置项
+// 多端同步：配置项始终可见（启用前即可先填写），仅按同步模式切换间隔/次数项
 function updateSyncVisibility() {
-  const enabledEl = document.getElementById("sync-enabled");
-  const enabled = !!enabledEl?.checked;
   const modeEl = document.getElementById("sync-mode");
   const mode = modeEl?.value === "event" ? "event" : "interval";
 
@@ -603,15 +609,19 @@ function updateSyncVisibility() {
     if (el) el.style.display = show ? "flex" : "none";
   };
 
-  toggle("sync-server-port-item", enabled);
-  toggle("sync-remote-host-item", enabled);
-  toggle("sync-remote-port-item", enabled);
-  toggle("sync-proxy-item", enabled);
-  toggle("sync-mode-item", enabled);
-  toggle("sync-interval-item", enabled && mode === "interval");
-  toggle("sync-event-item", enabled && mode === "event");
-  toggle("sync-max-items-item", enabled);
-  toggle("sync-status-item", enabled);
+  [
+    "sync-server-enabled-item",
+    "sync-server-port-item",
+    "sync-remote-host-item",
+    "sync-remote-port-item",
+    "sync-proxy-item",
+    "sync-mode-item",
+    "sync-max-items-item",
+    "sync-test-item",
+    "sync-status-item",
+  ].forEach((id) => toggle(id, true));
+  toggle("sync-interval-item", mode === "interval");
+  toggle("sync-event-item", mode === "event");
 }
 
 // 多端同步：回显服务端运行状态与上次同步结果
@@ -622,6 +632,7 @@ async function renderSyncStatus() {
 
   try {
     const status = await invoke("get_sync_status");
+    lastSyncPanelUrls = Array.isArray(status.panel_urls) ? status.panel_urls : [];
     if (status.server_running) {
       badge.textContent = t("settings.storage.syncRunning");
       badge.className = "status-badge status-running";
@@ -632,19 +643,31 @@ async function renderSyncStatus() {
 
     if (text) {
       const parts = [];
-      if (status.server_running) {
+      if (status.server_error) {
         parts.push(
-          t("settings.storage.syncPanelHint").replace("{port}", status.server_port)
+          t("settings.storage.syncServerError").replace("{error}", status.server_error)
         );
-      }
-      if (status.last_message) {
-        parts.push(status.last_message);
+      } else if (status.server_running) {
+        if (lastSyncPanelUrls.length) {
+          parts.push(
+            t("settings.storage.syncPanelUrl").replace(
+              "{url}",
+              lastSyncPanelUrls.join(" / ")
+            )
+          );
+        }
       } else if (status.enabled) {
+        parts.push(t("settings.storage.syncServerOffHint"));
+      }
+      if (status.enabled) {
         parts.push(
           t("settings.storage.syncTargetHint")
             .replace("{host}", status.remote_host || "127.0.0.1")
             .replace("{port}", status.remote_port)
         );
+      }
+      if (status.last_message) {
+        parts.push(status.last_message);
       }
       text.textContent = parts.join(" · ");
     }
@@ -652,6 +675,29 @@ async function renderSyncStatus() {
     console.error("获取同步状态失败:", e);
     badge.textContent = t("settings.storage.syncStopped");
     badge.className = "status-badge status-stopped";
+  }
+}
+
+// 复制文本到剪贴板（兼容非安全上下文）
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (e) {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch (e) {
+    return false;
   }
 }
 
@@ -683,7 +729,14 @@ function bindSyncListeners() {
     });
   }
 
-  bindNumber("sync-server-port", "server_port", 3210, 1024, 65535);
+  const syncServerEnabled = document.getElementById("sync-server-enabled");
+  if (syncServerEnabled) {
+    syncServerEnabled.addEventListener("change", function () {
+      ensureSync().server_enabled = this.checked;
+    });
+  }
+
+  bindNumber("sync-server-port", "server_port", 3210, 0, 65535);
   bindNumber("sync-remote-port", "remote_port", 3210, 1024, 65535);
   bindNumber("sync-interval-secs", "interval_secs", 60, 1, 86400);
   bindNumber("sync-event-threshold", "event_threshold", 5, 1, 1000);
@@ -738,6 +791,88 @@ function bindSyncListeners() {
         syncNowBtn.disabled = false;
         await renderSyncStatus();
       }
+    });
+  }
+
+  // 测试连接：用当前填写的远端地址/端口/代理发起 GET /api/data
+  const syncTestBtn = document.getElementById("sync-test-btn");
+  if (syncTestBtn) {
+    syncTestBtn.addEventListener("click", async () => {
+      const resultEl = document.getElementById("sync-test-result");
+      const sync = ensureSync();
+      const host = (
+        document.getElementById("sync-remote-host")?.value ||
+        sync.remote_host ||
+        "127.0.0.1"
+      ).trim();
+      const parsedPort = parseInt(document.getElementById("sync-remote-port")?.value, 10);
+      const port = Number.isFinite(parsedPort) ? parsedPort : sync.remote_port || 3210;
+      const proxy = (
+        document.getElementById("sync-proxy")?.value ??
+        sync.proxy ??
+        ""
+      ).trim();
+
+      syncTestBtn.disabled = true;
+      if (resultEl) resultEl.textContent = t("settings.storage.syncTesting");
+      try {
+        const r = await invoke("test_sync_connection", { host, port, proxy });
+        if (resultEl) {
+          resultEl.textContent = t("settings.storage.syncTestOk")
+            .replace("{latency}", r.latency_ms ?? "-")
+            .replace("{version}", r.version || "-")
+            .replace("{history}", r.history ?? 0)
+            .replace("{favorites}", r.favorites ?? 0)
+            .replace("{expand}", r.text_expand ?? 0);
+        }
+      } catch (e) {
+        console.error("测试连接失败:", e);
+        if (resultEl) {
+          resultEl.textContent = t("settings.storage.syncTestFailed").replace(
+            "{error}",
+            String(e)
+          );
+        }
+      } finally {
+        syncTestBtn.disabled = false;
+      }
+    });
+  }
+
+  // 复制部署提示词
+  const syncCopyPromptBtn = document.getElementById("sync-copy-prompt-btn");
+  if (syncCopyPromptBtn) {
+    syncCopyPromptBtn.addEventListener("click", async () => {
+      const { showNotification } = await import("./ui.js");
+      try {
+        const prompt = await invoke("get_sync_deploy_prompt");
+        const ok = await copyText(String(prompt || ""));
+        showNotification(
+          ok ? t("settings.storage.syncCopied") : t("settings.storage.syncCopyFailed")
+        );
+      } catch (e) {
+        console.error("复制部署提示词失败:", e);
+        showNotification(t("settings.storage.syncCopyFailed"));
+      }
+    });
+  }
+
+  // 复制面板地址（若状态尚未刷新则先刷新一次）
+  const syncCopyPanelBtn = document.getElementById("sync-copy-panel-btn");
+  if (syncCopyPanelBtn) {
+    syncCopyPanelBtn.addEventListener("click", async () => {
+      const { showNotification } = await import("./ui.js");
+      if (!lastSyncPanelUrls.length) {
+        await renderSyncStatus();
+      }
+      if (!lastSyncPanelUrls.length) {
+        showNotification(t("settings.storage.syncNoPanel"));
+        return;
+      }
+      const ok = await copyText(lastSyncPanelUrls[0]);
+      showNotification(
+        ok ? t("settings.storage.syncCopied") : t("settings.storage.syncCopyFailed")
+      );
     });
   }
 }

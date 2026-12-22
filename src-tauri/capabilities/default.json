@@ -62,6 +62,7 @@
     "allow-autostart-operations",
     "allow-mcp-operations",
     "allow-system-fonts",
-    "allow-update-operations"
+    "allow-update-operations",
+    "allow-sync-operations"
   ]
 }
