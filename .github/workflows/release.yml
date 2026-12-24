@@ -266,7 +266,7 @@ jobs:
           GITEE_REPO: ${{ vars.GITEE_REPO }}
         if: env.GITEE_TOKEN != '' && env.GITEE_REPO != ''
         run: |
-          set -e
+          set -euo pipefail
           if [ -z "$GITEE_TOKEN" ] || [ -z "$GITEE_REPO" ]; then
             echo "GITEE_TOKEN / GITEE_REPO 未配置，跳过 Gitee 同步"
             exit 0
@@ -274,32 +274,49 @@ jobs:
 
           TAG="${GITHUB_REF_NAME}"
           OWNER_REPO="$GITEE_REPO"
+          API="https://gitee.com/api/v5/repos/${OWNER_REPO}"
+          # 日志脱敏，避免输出 access_token
+          mask() { sed -E "s/${GITEE_TOKEN}/***/g"; }
 
-          # 1. 删除 Gitee 端已存在的同名 release（如果有）
-          EXISTING=$(curl -s "https://gitee.com/api/v5/repos/${OWNER_REPO}/releases/${TAG}?access_token=${GITEE_TOKEN}" || true)
+          # 公共 GET/POST 封装：长超时 + 重试；失败时返回非 0 由调用方处理
+          gitee_curl() {
+            curl -sS --http1.1 --connect-timeout 30 --max-time 180 \
+              --retry 3 --retry-delay 5 --retry-all-errors \
+              "$@"
+          }
+
+          # 1. 删除 Gitee 端已存在的同名 release（如果有），避免重复创建失败
+          EXISTING=$(gitee_curl "${API}/releases/${TAG}?access_token=${GITEE_TOKEN}" || true)
           EXISTING_ID=$(echo "$EXISTING" | jq -r '.id // empty' 2>/dev/null || true)
           if [ -n "$EXISTING_ID" ] && [ "$EXISTING_ID" != "null" ]; then
             echo "删除 Gitee 已存在的 release id=$EXISTING_ID"
-            curl -s -X DELETE \
-              "https://gitee.com/api/v5/repos/${OWNER_REPO}/releases/${EXISTING_ID}?access_token=${GITEE_TOKEN}" \
-              -o /dev/null
+            gitee_curl -X DELETE \
+              "${API}/releases/${EXISTING_ID}?access_token=${GITEE_TOKEN}" \
+              -o /dev/null || true
+            sleep 3
           fi
 
-          # 2. 创建新 release
-          # Gitee API 必填 target_commitish（默认指向 tag 所在的 commit）
-          CREATE_RESP=$(curl -s -X POST \
-            "https://gitee.com/api/v5/repos/${OWNER_REPO}/releases?access_token=${GITEE_TOKEN}" \
-            -H "Content-Type: application/json" \
-            -d "$(jq -n \
-              --arg tag "$TAG" \
-              --arg name "SnipJet $TAG" \
-              --arg body "同步自 GitHub Releases，标签：$TAG" \
-              '{tag_name:$tag, name:$name, body:$body, prerelease:false, target_commitish:$tag}')")
-          echo "Create release resp: $CREATE_RESP"
-          RELEASE_ID=$(echo "$CREATE_RESP" | jq -r '.id // empty')
-
+          # 2. 创建新 release（带重试）；target_commitish 用 commit SHA，避免 tag 尚未同步到 Gitee 的竞态
+          RELEASE_ID=""
+          for attempt in 1 2 3 4 5; do
+            CREATE_RESP=$(gitee_curl -X POST \
+              "${API}/releases?access_token=${GITEE_TOKEN}" \
+              -H "Content-Type: application/json" \
+              -d "$(jq -n \
+                --arg tag "$TAG" \
+                --arg name "SnipJet $TAG" \
+                --arg body "同步自 GitHub Releases，标签：$TAG" \
+                --arg target "${GITHUB_SHA}" \
+                '{tag_name:$tag, name:$name, body:$body, prerelease:false, target_commitish:$target}')" || true)
+            RELEASE_ID=$(echo "$CREATE_RESP" | jq -r '.id // empty' 2>/dev/null || true)
+            if [ -n "$RELEASE_ID" ] && [ "$RELEASE_ID" != "null" ]; then
+              break
+            fi
+            echo "创建 Gitee release 失败（第 ${attempt} 次）：$(echo "$CREATE_RESP" | mask)"
+            sleep $((attempt * 5))
+          done
           if [ -z "$RELEASE_ID" ] || [ "$RELEASE_ID" = "null" ]; then
-            echo "无法创建 Gitee release：$CREATE_RESP"
+            echo "::error::无法创建 Gitee release"
             exit 1
           fi
           echo "Gitee release id = $RELEASE_ID"
@@ -308,14 +325,77 @@ jobs:
           # Gitee 没有一等的校验和字段，把 checksums.txt 当普通附件传上去即可
           shopt -s globstar nullglob
           FILES=(artifacts/**/*.exe artifacts/**/*.msi artifacts/**/*.zip artifacts/**/*.md checksums.txt)
+
+          # 刷新当前 release 已存在的附件名（写入临时文件，避免 pipefail 下 grep -q 提前退出导致误判）
+          refresh_asset_names() {
+            gitee_curl "${API}/releases/${TAG}?access_token=${GITEE_TOKEN}" \
+              | jq -r '.assets[]?.name' > /tmp/gitee_assets.txt 2>/dev/null || true
+          }
+
+          # 单个文件上传：Gitee 上传链路较慢且易受网络抖动影响，
+          # 用 HTTP/1.1 + 20 分钟上限 + 低速自动中断，失败后由外层重试
+          upload_one() {
+            local file="$1" name code body
+            name=$(basename "$file")
+            echo "Uploading ${name} ($(stat -c%s "$file" 2>/dev/null || wc -c < "$file") bytes) ..."
+            if ! curl -sS --http1.1 --connect-timeout 30 --max-time 1200 \
+              --speed-limit 2048 --speed-time 120 \
+              -w "\n%{http_code}" \
+              -X POST \
+              "${API}/releases/${RELEASE_ID}/attach_files?access_token=${GITEE_TOKEN}" \
+              -F "file=@${file}" > /tmp/upload_resp.txt; then
+              echo "上传 ${name} 网络异常或超时，准备重试"
+              return 1
+            fi
+            code=$(tail -n1 /tmp/upload_resp.txt | tr -d '\r')
+            body=$(sed '$d' /tmp/upload_resp.txt)
+            if [[ ! "$code" =~ ^2[0-9][0-9]$ ]]; then
+              echo "上传 ${name} 失败 HTTP ${code}: $(echo "$body" | mask)"
+              return 1
+            fi
+            echo "上传 ${name} 完成 HTTP ${code}"
+            return 0
+          }
+
+          FAILED=0
           for f in "${FILES[@]}"; do
             # glob 未命中时会原样返回字面量，这里跳过，避免把字面量当文件名上传
             [ -f "$f" ] || { echo "跳过不存在的文件: $f"; continue; }
-            echo "Uploading $f ..."
-            curl -s -X POST \
-              "https://gitee.com/api/v5/repos/${OWNER_REPO}/releases/${RELEASE_ID}/attach_files?access_token=${GITEE_TOKEN}" \
-              -F "file=@${f}"
-            echo
+            name=$(basename "$f")
+            uploaded=0
+            for attempt in 1 2 3 4 5; do
+              refresh_asset_names
+              if grep -Fxq "$name" /tmp/gitee_assets.txt; then
+                echo "附件已存在，跳过：$name"
+                uploaded=1
+                break
+              fi
+              if upload_one "$f"; then
+                uploaded=1
+                break
+              fi
+              echo "第 ${attempt} 次上传 ${name} 失败，等待后重试..."
+              sleep $((attempt * 5))
+            done
+            if [ "$uploaded" -ne 1 ]; then
+              echo "::error::Gitee 附件上传最终失败: $name"
+              FAILED=1
+            fi
           done
+
+          # 4. 最终校验：所有预期附件都在 Gitee release 上
+          refresh_asset_names
+          MISSING=""
+          for f in "${FILES[@]}"; do
+            [ -f "$f" ] || continue
+            name=$(basename "$f")
+            if ! grep -Fxq "$name" /tmp/gitee_assets.txt; then
+              MISSING="${MISSING} ${name}"
+            fi
+          done
+          if [ -n "$MISSING" ] || [ "$FAILED" -ne 0 ]; then
+            echo "::error::Gitee 同步未完整完成，缺失附件:${MISSING:- 无}"
+            exit 1
+          fi
 
           echo "Gitee 同步完成"
